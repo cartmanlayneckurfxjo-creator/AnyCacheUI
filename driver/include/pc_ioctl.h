@@ -45,6 +45,7 @@ typedef wchar_t pc_wchar;
 #define IOCTL_PC_DUMP_L1_INDEX CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_PC_SET_READAHEAD CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_PC_SET_EXCLUDES  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_PC_RELEASE_L1    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80B, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 typedef struct _PC_CACHE_STATS {
     pc_u64 read_requests;
@@ -68,19 +69,21 @@ typedef struct _PC_CACHE_STATS {
     pc_u64 deferred_flushes;
     pc_u32 l2_attached;
     pc_u32 defer_latency_ms;
+    /* v0.6.1.0: TBW wear savings (dirty overwrites absorbed in L1 before flush) */
+    pc_u64 coalesced_write_blocks;
 } PC_CACHE_STATS, *PPC_CACHE_STATS;
 
 typedef struct _PC_VOLUME_INFO {
     pc_u32 volume_id;
     pc_u32 enabled;
-    pc_u32 mode;      /* PC_MODE_READ_ONLY / PC_MODE_READ_WRITE / PC_MODE_DEFER_WRITE */
-    pc_u32 reserved;
+    pc_u32 mode;         /* PC_MODE_READ_ONLY / PC_MODE_READ_WRITE / PC_MODE_DEFER_WRITE */
+    pc_u32 drive_letter; /* v0.7.0.0: ASCII/Unicode uppercase letter ('C', 'D', ...) or 0 */
     PC_CACHE_STATS stats;
 } PC_VOLUME_INFO, *PPC_VOLUME_INFO;
 
 typedef struct _PC_VOLUME_LIST {
     pc_u32 count;
-    pc_u32 reserved;
+    pc_u32 fail_safe_triggered; /* v0.7.0.0: 1 if Defer-Write rolled back on dirty boot */
     PC_VOLUME_INFO volumes[PC_MAX_VOLUMES];
 } PC_VOLUME_LIST, *PPC_VOLUME_LIST;
 

@@ -293,6 +293,9 @@ int pc_l1_insert_ex(
             s->dirty = 1;
             s->dirty_since_ms = now_ms;
             cache->dirty_count++;
+        } else if (!s->flush_in_flight) {
+            /* Previous dirty write was absorbed in L1 before hitting the disk. */
+            cache->stats.coalesced_write_blocks++;
         }
     } else if (s->dirty) {
         s->dirty = 0;
@@ -333,10 +336,14 @@ int pc_l1_update_existing(
         data,
         len
     );
-    if (mark_dirty && !s->dirty) {
-        s->dirty = 1;
-        s->dirty_since_ms = now_ms;
-        cache->dirty_count++;
+    if (mark_dirty) {
+        if (!s->dirty) {
+            s->dirty = 1;
+            s->dirty_since_ms = now_ms;
+            cache->dirty_count++;
+        } else if (!s->flush_in_flight) {
+            cache->stats.coalesced_write_blocks++;
+        }
     }
     return 1;
 }
@@ -518,6 +525,7 @@ void pc_l1_reset_stats(PC_L1_CACHE *cache) {
     cache->stats.deferred_flushes = 0;
     cache->stats.l2_attached = 0;
     cache->stats.defer_latency_ms = 0;
+    cache->stats.coalesced_write_blocks = 0;
 }
 
 void pc_l1_get_stats(const PC_L1_CACHE *cache, PC_CACHE_STATS *out_stats) {

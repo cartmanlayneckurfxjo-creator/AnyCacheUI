@@ -20,13 +20,15 @@
 
 #define PC_DEFAULT_BLOCK_SIZE      4096u
 #define PC_DEFAULT_CAPACITY_BLOCKS 8192u /* 32 MiB L1 RAM pool per filtered volume */
-#define PC_MAX_CACHED_IRP_BLOCKS   128u  /* 512 KiB max multi-block IRP fast path */
+#define PC_MAX_CACHED_IRP_BLOCKS   256u  /* 1 MiB max multi-block IRP fast path */
 #define PC_MIN_AUTO_CACHE_BYTES    (1024ULL * 1024ULL * 1024ULL) /* 1 GiB: skip System Reserved / Recovery */
+#define PC_REG_PARAMS_PATH         L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\primocache_filter\\Parameters"
 
 typedef struct _PC_DEVICE_EXT {
     BOOLEAN is_control_device;
     PDEVICE_OBJECT self_dev;
     PDEVICE_OBJECT lower_dev;
+    PDEVICE_OBJECT pdo;
     LIST_ENTRY list_entry;
     BOOLEAN in_volume_list;
     BOOLEAN shutdown_registered;
@@ -50,12 +52,370 @@ typedef struct _PC_DEVICE_EXT {
     ULONG seq_read_streak;
     pc_u32 exclude_count;
     PC_EXCLUDE_RANGE exclude_ranges[PC_MAX_EXCLUDES];
+    /* v0.7.0.0: cached DOS drive letter ('C', 'D', ...) or 0 */
+    pc_u32 drive_letter;
+    BOOLEAN l2_autoload_attempted;
 } PC_DEVICE_EXT, *PPC_DEVICE_EXT;
 
 static PDEVICE_OBJECT g_ctl_device = NULL;
 static LIST_ENTRY g_volume_list;
 static KSPIN_LOCK g_volume_list_lock;
 static LONG g_next_volume_id = 0;
+static BOOLEAN g_dirty_boot_detected = FALSE;
+static BOOLEAN g_fail_safe_triggered = FALSE;
+
+static NTSTATUS PcRegOpenSubkey(PCWSTR subkey_name, BOOLEAN create, PHANDLE out_key) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || out_key == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    WCHAR path_buf[260];
+    UNICODE_STRING key_path;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE params_key = NULL;
+    NTSTATUS st;
+
+    *out_key = NULL;
+    RtlInitUnicodeString(&key_path, PC_REG_PARAMS_PATH);
+    InitializeObjectAttributes(&oa, &key_path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = create
+        ? ZwCreateKey(&params_key, KEY_ALL_ACCESS, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL)
+        : ZwOpenKey(&params_key, KEY_READ, &oa);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+
+    if (subkey_name == NULL || subkey_name[0] == L'\0') {
+        *out_key = params_key;
+        return STATUS_SUCCESS;
+    }
+
+    RtlInitUnicodeString(&key_path, subkey_name);
+    (void)path_buf;
+    InitializeObjectAttributes(&oa, &key_path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, params_key, NULL);
+    st = create
+        ? ZwCreateKey(out_key, KEY_ALL_ACCESS, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL)
+        : ZwOpenKey(out_key, KEY_READ, &oa);
+    ZwClose(params_key);
+    return st;
+}
+
+static NTSTATUS PcRegWriteDword(HANDLE key, PCWSTR name, pc_u32 value) {
+    UNICODE_STRING val_name;
+    ULONG data = (ULONG)value;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || key == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    RtlInitUnicodeString(&val_name, name);
+    return ZwSetValueKey(key, &val_name, 0, REG_DWORD, &data, sizeof(data));
+}
+
+static BOOLEAN PcRegReadDword(HANDLE key, PCWSTR name, pc_u32 *out_value) {
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+    UNICODE_STRING val_name;
+    ULONG result_len = 0;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || key == NULL || out_value == NULL) {
+        return FALSE;
+    }
+    RtlInitUnicodeString(&val_name, name);
+    NTSTATUS st = ZwQueryValueKey(key, &val_name, KeyValuePartialInformation, buf, sizeof(buf), &result_len);
+    if (NT_SUCCESS(st) && info->Type == REG_DWORD && info->DataLength == sizeof(ULONG)) {
+        RtlCopyMemory(out_value, info->Data, sizeof(ULONG));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static VOID PcFormatVolSubkeyName(pc_u32 volume_id, WCHAR out_buf[32]) {
+    static const WCHAR prefix[] = L"Vol_";
+    WCHAR digits[16];
+    ULONG dcount = 0;
+    pc_u32 v = volume_id;
+    ULONG pos = 0;
+
+    while (prefix[pos] != L'\0') {
+        out_buf[pos] = prefix[pos];
+        pos++;
+    }
+    if (v == 0) {
+        digits[dcount++] = L'0';
+    } else {
+        while (v > 0 && dcount < 15) {
+            digits[dcount++] = (WCHAR)(L'0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    while (dcount > 0) {
+        out_buf[pos++] = digits[--dcount];
+    }
+    out_buf[pos] = L'\0';
+}
+
+static VOID PcSaveVolumeConfig(
+    pc_u32 volume_id,
+    pc_u32 block_size,
+    pc_u32 l1_size_mb,
+    pc_u32 mode,
+    pc_u32 defer_latency_ms
+) {
+    WCHAR sub[32];
+    HANDLE key = NULL;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    PcFormatVolSubkeyName(volume_id, sub);
+    if (NT_SUCCESS(PcRegOpenSubkey(sub, TRUE, &key))) {
+        (void)PcRegWriteDword(key, L"BlockSize", block_size);
+        (void)PcRegWriteDword(key, L"L1SizeMB", l1_size_mb);
+        (void)PcRegWriteDword(key, L"Mode", mode);
+        (void)PcRegWriteDword(key, L"DeferLatencyMs", defer_latency_ms);
+        (void)PcRegWriteDword(key, L"Released", 0u);
+        ZwClose(key);
+    }
+}
+
+static VOID PcSaveVolumeReleased(pc_u32 volume_id, pc_u32 released) {
+    WCHAR sub[32];
+    HANDLE key = NULL;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    PcFormatVolSubkeyName(volume_id, sub);
+    if (NT_SUCCESS(PcRegOpenSubkey(sub, TRUE, &key))) {
+        (void)PcRegWriteDword(key, L"Released", released);
+        ZwClose(key);
+    }
+}
+
+static VOID PcSaveVolumeReadAhead(pc_u32 volume_id, pc_u32 blocks) {
+    WCHAR sub[32];
+    HANDLE key = NULL;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    PcFormatVolSubkeyName(volume_id, sub);
+    if (NT_SUCCESS(PcRegOpenSubkey(sub, TRUE, &key))) {
+        (void)PcRegWriteDword(key, L"ReadAheadBlocks", blocks);
+        ZwClose(key);
+    }
+}
+
+static BOOLEAN PcLoadVolumeConfig(
+    pc_u32 volume_id,
+    pc_u32 *out_bs,
+    pc_u32 *out_cap_blocks,
+    pc_u32 *out_mode,
+    pc_u32 *out_defer_ms,
+    pc_u32 *out_ra_blocks,
+    BOOLEAN *out_released
+) {
+    WCHAR sub[32];
+    HANDLE key = NULL;
+    pc_u32 bs = PC_DEFAULT_BLOCK_SIZE;
+    pc_u32 mb = (PC_DEFAULT_CAPACITY_BLOCKS * PC_DEFAULT_BLOCK_SIZE) / (1024u * 1024u);
+    pc_u32 mode = PC_MODE_READ_ONLY;
+    pc_u32 defer_ms = PC_DEFER_DEFAULT_LATENCY_MS;
+    pc_u32 ra = 0u;
+    pc_u32 released = 0u;
+    BOOLEAN loaded = FALSE;
+
+    if (out_released != NULL) {
+        *out_released = FALSE;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+    PcFormatVolSubkeyName(volume_id, sub);
+    if (NT_SUCCESS(PcRegOpenSubkey(sub, FALSE, &key))) {
+        loaded = TRUE;
+        (void)PcRegReadDword(key, L"BlockSize", &bs);
+        (void)PcRegReadDword(key, L"L1SizeMB", &mb);
+        (void)PcRegReadDword(key, L"Mode", &mode);
+        (void)PcRegReadDword(key, L"DeferLatencyMs", &defer_ms);
+        (void)PcRegReadDword(key, L"ReadAheadBlocks", &ra);
+        (void)PcRegReadDword(key, L"Released", &released);
+        ZwClose(key);
+    }
+    if (out_released != NULL) {
+        *out_released = (released != 0u);
+    }
+
+    if (bs < 4096u || bs > 524288u || (bs & (bs - 1u)) != 0) {
+        bs = PC_DEFAULT_BLOCK_SIZE;
+    }
+    if (mb < 4u || mb > 4096u) {
+        mb = (PC_DEFAULT_CAPACITY_BLOCKS * PC_DEFAULT_BLOCK_SIZE) / (1024u * 1024u);
+    }
+    if (mode > PC_MODE_DEFER_WRITE) {
+        mode = PC_MODE_READ_ONLY;
+    }
+    /* Fail-safe: roll back Defer-Write to safe Write-Through after unclean shutdown. */
+    if (g_dirty_boot_detected && mode == PC_MODE_DEFER_WRITE) {
+        mode = PC_MODE_READ_WRITE;
+        g_fail_safe_triggered = TRUE;
+        PcSaveVolumeConfig(volume_id, bs, mb, mode, defer_ms);
+    }
+    if (ra > 16u) {
+        ra = 16u;
+    }
+
+    pc_u64 cap64 = ((pc_u64)mb * 1024ULL * 1024ULL) / (pc_u64)bs;
+    if (cap64 == 0 || cap64 > 0x100000ULL) {
+        bs = PC_DEFAULT_BLOCK_SIZE;
+        cap64 = PC_DEFAULT_CAPACITY_BLOCKS;
+    }
+
+    *out_bs = bs;
+    *out_cap_blocks = (pc_u32)cap64;
+    *out_mode = mode;
+    *out_defer_ms = defer_ms;
+    *out_ra_blocks = ra;
+    return loaded;
+}
+
+static VOID PcSetDirtyBootFlag(pc_u32 dirty_val) {
+    HANDLE key = NULL;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    if (NT_SUCCESS(PcRegOpenSubkey(NULL, TRUE, &key))) {
+        (void)PcRegWriteDword(key, L"DirtyBoot", dirty_val);
+        ZwClose(key);
+    }
+}
+
+static BOOLEAN PcCheckAndArmDirtyBoot(VOID) {
+    HANDLE key = NULL;
+    pc_u32 prev_dirty = 0u;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+    if (NT_SUCCESS(PcRegOpenSubkey(NULL, TRUE, &key))) {
+        (void)PcRegReadDword(key, L"DirtyBoot", &prev_dirty);
+        (void)PcRegWriteDword(key, L"DirtyBoot", 1u);
+        ZwClose(key);
+    }
+    return prev_dirty != 0u;
+}
+
+static VOID PcSaveVolumeL2(pc_u32 volume_id, PCWSTR nt_path, pc_u32 capacity_mb) {
+    WCHAR sub[32];
+    HANDLE key = NULL;
+    UNICODE_STRING val_name;
+    ULONG byte_len = 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    PcFormatVolSubkeyName(volume_id, sub);
+    if (NT_SUCCESS(PcRegOpenSubkey(sub, TRUE, &key))) {
+        if (nt_path != NULL && nt_path[0] != L'\0' && capacity_mb >= 4u) {
+            while (nt_path[byte_len] != L'\0' && byte_len < (PC_MAX_L2_PATH - 1)) {
+                byte_len++;
+            }
+            RtlInitUnicodeString(&val_name, L"L2Path");
+            (void)ZwSetValueKey(key, &val_name, 0, REG_SZ, (PVOID)nt_path, (byte_len + 1) * sizeof(WCHAR));
+            (void)PcRegWriteDword(key, L"L2CapacityMB", capacity_mb);
+        } else {
+            RtlInitUnicodeString(&val_name, L"L2Path");
+            (void)ZwDeleteValueKey(key, &val_name);
+            (void)PcRegWriteDword(key, L"L2CapacityMB", 0u);
+        }
+        ZwClose(key);
+    }
+}
+
+static BOOLEAN PcLoadVolumeL2(pc_u32 volume_id, WCHAR out_path[PC_MAX_L2_PATH], pc_u32 *out_cap_mb) {
+    WCHAR sub[32];
+    HANDLE key = NULL;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + (PC_MAX_L2_PATH * sizeof(WCHAR))];
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+    UNICODE_STRING val_name;
+    ULONG result_len = 0;
+    pc_u32 cap_mb = 0u;
+    BOOLEAN ok = FALSE;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || out_path == NULL || out_cap_mb == NULL) {
+        return FALSE;
+    }
+    out_path[0] = L'\0';
+    *out_cap_mb = 0u;
+    PcFormatVolSubkeyName(volume_id, sub);
+    if (!NT_SUCCESS(PcRegOpenSubkey(sub, FALSE, &key))) {
+        return FALSE;
+    }
+    if (PcRegReadDword(key, L"L2CapacityMB", &cap_mb) && cap_mb >= 4u && cap_mb <= 16384u) {
+        RtlInitUnicodeString(&val_name, L"L2Path");
+        if (NT_SUCCESS(ZwQueryValueKey(key, &val_name, KeyValuePartialInformation, buf, sizeof(buf), &result_len)) &&
+            info->Type == REG_SZ && info->DataLength >= sizeof(WCHAR)) {
+            ULONG chars = info->DataLength / sizeof(WCHAR);
+            if (chars >= PC_MAX_L2_PATH) {
+                chars = PC_MAX_L2_PATH - 1;
+            }
+            RtlCopyMemory(out_path, info->Data, chars * sizeof(WCHAR));
+            out_path[chars] = L'\0';
+            if (out_path[0] != L'\0') {
+                *out_cap_mb = cap_mb;
+                ok = TRUE;
+            }
+        }
+    }
+    ZwClose(key);
+    return ok;
+}
+
+static pc_u32 PcQueryDriveLetter(PPC_DEVICE_EXT ext) {
+    UNICODE_STRING dos_name;
+    pc_u32 letter = 0u;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || ext == NULL || ext->pdo == NULL) {
+        return 0u;
+    }
+    RtlZeroMemory(&dos_name, sizeof(dos_name));
+    if (NT_SUCCESS(IoVolumeDeviceToDosName(ext->pdo, &dos_name))) {
+        if (dos_name.Buffer != NULL && dos_name.Length >= 2 * sizeof(WCHAR) && dos_name.Buffer[1] == L':') {
+            WCHAR ch = dos_name.Buffer[0];
+            if (ch >= L'a' && ch <= L'z') {
+                ch = (WCHAR)(ch - L'a' + L'A');
+            }
+            if (ch >= L'A' && ch <= L'Z') {
+                letter = (pc_u32)ch;
+            }
+        }
+        if (dos_name.Buffer != NULL) {
+            ExFreePool(dos_name.Buffer);
+        }
+    }
+    return letter;
+}
+
+static VOID PcTryAutoAttachL2(PPC_DEVICE_EXT ext) {
+    WCHAR l2_path[PC_MAX_L2_PATH];
+    pc_u32 l2_mb = 0u;
+    UNICODE_STRING nt_path;
+    ULONG bs;
+    pc_u64 cap_blocks_64;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || ext == NULL || !ext->cache_initialized || ext->l2_store.attached) {
+        return;
+    }
+    if (!PcLoadVolumeL2(ext->volume_id, l2_path, &l2_mb)) {
+        return;
+    }
+    bs = ext->l1_cache.block_size;
+    if (bs == 0u) {
+        return;
+    }
+    cap_blocks_64 = ((pc_u64)l2_mb * 1024ULL * 1024ULL) / (pc_u64)bs;
+    if (cap_blocks_64 == 0u || cap_blocks_64 > 0x400000ULL) {
+        return;
+    }
+    RtlInitUnicodeString(&nt_path, l2_path);
+    if (NT_SUCCESS(pc_l2_store_open(&ext->l2_store, &nt_path, bs, (pc_u32)cap_blocks_64))) {
+        ext->l2_autoload_attempted = TRUE;
+    }
+}
 
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_ADD_DEVICE PcAddDevice;
@@ -746,12 +1106,16 @@ NTSTATUS PcDispatchFlushBuffers(PDEVICE_OBJECT dev_obj, PIRP irp) {
 
 NTSTATUS PcDispatchShutdown(PDEVICE_OBJECT dev_obj, PIRP irp) {
     PPC_DEVICE_EXT ext = (PPC_DEVICE_EXT)dev_obj->DeviceExtension;
-    if (!ext->is_control_device && ext->cache_initialized) {
+    if (!ext->is_control_device) {
         if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-            PcDrainDirtyBlocks(ext, TRUE);
-            if (ext->l2_store.attached) {
-                pc_l2_store_flush_metadata(&ext->l2_store);
+            if (ext->cache_initialized) {
+                PcDrainDirtyBlocks(ext, TRUE);
+                if (ext->l2_store.attached) {
+                    pc_l2_store_flush_metadata(&ext->l2_store);
+                }
             }
+            /* Mark clean shutdown once dirty blocks are drained. */
+            PcSetDirtyBootFlag(0u);
         }
     }
     return PcDispatchPassThrough(dev_obj, irp);
@@ -878,6 +1242,7 @@ NTSTATUS PcDispatchDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp) {
                     total.l2_capacity_blocks += v.l2_capacity_blocks;
                     total.dirty_blocks += v.dirty_blocks;
                     total.deferred_flushes += v.deferred_flushes;
+                    total.coalesced_write_blocks += v.coalesced_write_blocks;
                     if (v.l2_attached) total.l2_attached = 1u;
                     total.defer_latency_ms = v.defer_latency_ms;
                 }
@@ -899,15 +1264,26 @@ NTSTATUS PcDispatchDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp) {
 
                 RtlZeroMemory(list_out, sizeof(PC_VOLUME_LIST));
                 for (ULONG i = 0; i < count; ++i) {
+                    if (targets[i]->drive_letter == 0u && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                        targets[i]->drive_letter = PcQueryDriveLetter(targets[i]);
+                    }
+                    if (!targets[i]->l2_store.attached &&
+                        !targets[i]->l2_autoload_attempted &&
+                        targets[i]->cache_initialized &&
+                        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                        PcTryAutoAttachL2(targets[i]);
+                    }
                     list_out->volumes[i].volume_id = targets[i]->volume_id;
                     list_out->volumes[i].enabled =
                         (InterlockedCompareExchange(&targets[i]->enabled, 1, 1) != 0) ? 1u : 0u;
                     list_out->volumes[i].mode =
                         (pc_u32)InterlockedCompareExchange(&targets[i]->mode, 0, 0);
+                    list_out->volumes[i].drive_letter = targets[i]->drive_letter;
                     PcFillVolumeStats(targets[i], &list_out->volumes[i].stats);
                 }
 
                 list_out->count = count;
+                list_out->fail_safe_triggered = g_fail_safe_triggered ? 1u : 0u;
                 status = STATUS_SUCCESS;
                 info = sizeof(PC_VOLUME_LIST);
             } else {
@@ -1009,6 +1385,13 @@ NTSTATUS PcDispatchDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp) {
                     if (had_old) {
                         pc_l1_destroy(&old_cache);
                     }
+                    PcSaveVolumeConfig(
+                        targets[i]->volume_id,
+                        bs,
+                        mb,
+                        mode,
+                        targets[i]->defer_cfg.defer_latency_ms
+                    );
                 }
             } else {
                 status = STATUS_BUFFER_TOO_SMALL;
@@ -1046,6 +1429,10 @@ NTSTATUS PcDispatchDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp) {
                 }
 
                 status = pc_l2_store_open(&targets[0]->l2_store, &nt_path, bs, (pc_u32)cap_blocks_64);
+                if (NT_SUCCESS(status)) {
+                    targets[0]->l2_autoload_attempted = TRUE;
+                    PcSaveVolumeL2(targets[0]->volume_id, req->path, req->capacity_mb);
+                }
             } else {
                 status = STATUS_BUFFER_TOO_SMALL;
             }
@@ -1059,6 +1446,7 @@ NTSTATUS PcDispatchDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp) {
                 ULONG count = PcCollectTargets(req->volume_id, targets);
                 for (ULONG i = 0; i < count; ++i) {
                     pc_l2_store_close(&targets[i]->l2_store);
+                    PcSaveVolumeL2(targets[i]->volume_id, NULL, 0u);
                 }
                 status = STATUS_SUCCESS;
             } else {
@@ -1109,6 +1497,7 @@ NTSTATUS PcDispatchDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp) {
                 ULONG count = PcCollectTargets(req->volume_id, targets);
                 for (ULONG i = 0; i < count; ++i) {
                     InterlockedExchange(&targets[i]->readahead_blocks, (LONG)blocks);
+                    PcSaveVolumeReadAhead(targets[i]->volume_id, blocks);
                 }
                 status = STATUS_SUCCESS;
             } else {
@@ -1139,6 +1528,48 @@ NTSTATUS PcDispatchDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp) {
                         }
                     }
                     KeReleaseSpinLock(&targets[i]->cache_lock, cache_irql);
+                }
+                status = STATUS_SUCCESS;
+            } else {
+                status = STATUS_BUFFER_TOO_SMALL;
+            }
+            break;
+
+        case IOCTL_PC_RELEASE_L1:
+            if (sp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(PC_L2_DETACH_REQUEST) &&
+                irp->AssociatedIrp.SystemBuffer != NULL) {
+                PPC_L2_DETACH_REQUEST req = (PPC_L2_DETACH_REQUEST)irp->AssociatedIrp.SystemBuffer;
+                PPC_DEVICE_EXT targets[PC_MAX_VOLUMES];
+                ULONG count = PcCollectTargets(req->volume_id, targets);
+
+                for (ULONG i = 0; i < count; ++i) {
+                    PC_L1_CACHE old_cache;
+                    BOOLEAN had_old = FALSE;
+                    KIRQL cache_irql;
+
+                    /* Disable bypass first so no new I/O touches L1 while draining. */
+                    InterlockedExchange(&targets[i]->enabled, 0);
+                    PcDrainDirtyBlocks(targets[i], TRUE);
+                    PcStopFlusher(targets[i]);
+                    pc_l2_store_close(&targets[i]->l2_store);
+
+                    RtlZeroMemory(&old_cache, sizeof(old_cache));
+                    KeAcquireSpinLock(&targets[i]->cache_lock, &cache_irql);
+                    if (targets[i]->cache_initialized) {
+                        old_cache = targets[i]->l1_cache;
+                        RtlZeroMemory(&targets[i]->l1_cache, sizeof(PC_L1_CACHE));
+                        targets[i]->cache_initialized = FALSE;
+                        had_old = TRUE;
+                    }
+                    targets[i]->defer_cfg.policy = PcWriteThrough;
+                    InterlockedExchange(&targets[i]->mode, (LONG)PC_MODE_READ_ONLY);
+                    KeReleaseSpinLock(&targets[i]->cache_lock, cache_irql);
+
+                    if (had_old) {
+                        pc_l1_destroy(&old_cache);
+                    }
+                    PcSaveVolumeReleased(targets[i]->volume_id, 1u);
+                    PcSaveVolumeL2(targets[i]->volume_id, NULL, 0u);
                 }
                 status = STATUS_SUCCESS;
             } else {
@@ -1295,16 +1726,45 @@ NTSTATUS PcDispatchPnp(PDEVICE_OBJECT dev_obj, PIRP irp) {
         if (NT_SUCCESS(status) && !ext->cache_initialized) {
             ULONGLONG vol_len = 0;
             NTSTATUS len_st = PcQueryVolumeLength(ext, &vol_len);
-            BOOLEAN skip_auto = (NT_SUCCESS(len_st) && vol_len > 0 && vol_len < PC_MIN_AUTO_CACHE_BYTES);
+            pc_u32 cfg_bs = PC_DEFAULT_BLOCK_SIZE;
+            pc_u32 cfg_cap = PC_DEFAULT_CAPACITY_BLOCKS;
+            pc_u32 cfg_mode = PC_MODE_READ_ONLY;
+            pc_u32 cfg_defer_ms = PC_DEFER_DEFAULT_LATENCY_MS;
+            pc_u32 cfg_ra = 0u;
+            BOOLEAN saved_released = FALSE;
+            BOOLEAN has_saved = PcLoadVolumeConfig(
+                ext->volume_id,
+                &cfg_bs,
+                &cfg_cap,
+                &cfg_mode,
+                &cfg_defer_ms,
+                &cfg_ra,
+                &saved_released
+            );
+            BOOLEAN skip_auto = saved_released ||
+                (!has_saved && NT_SUCCESS(len_st) && vol_len > 0 && vol_len < PC_MIN_AUTO_CACHE_BYTES);
             if (!skip_auto) {
                 PC_L1_CACHE init_cache;
                 RtlZeroMemory(&init_cache, sizeof(init_cache));
-                if (pc_l1_init(&init_cache, PC_DEFAULT_BLOCK_SIZE, PC_DEFAULT_CAPACITY_BLOCKS) == 0) {
+                if (cfg_mode == PC_MODE_DEFER_WRITE) {
+                    ext->defer_cfg.policy = PcDeferWrite;
+                    ext->defer_cfg.defer_latency_ms = cfg_defer_ms;
+                    pc_defer_normalize_config(&ext->defer_cfg);
+                    if (!NT_SUCCESS(PcEnsureFlusherStarted(ext))) {
+                        cfg_mode = PC_MODE_READ_WRITE;
+                        ext->defer_cfg.policy = PcWriteThrough;
+                    }
+                } else {
+                    ext->defer_cfg.policy = PcWriteThrough;
+                }
+                if (pc_l1_init(&init_cache, cfg_bs, cfg_cap) == 0) {
                     KIRQL old_irql;
                     KeAcquireSpinLock(&ext->cache_lock, &old_irql);
                     if (!ext->cache_initialized) {
                         ext->l1_cache = init_cache;
                         ext->cache_initialized = TRUE;
+                        InterlockedExchange(&ext->mode, (LONG)cfg_mode);
+                        InterlockedExchange(&ext->readahead_blocks, (LONG)cfg_ra);
                         InterlockedExchange(&ext->enabled, 1);
                     } else {
                         pc_l1_destroy(&init_cache);
@@ -1378,6 +1838,7 @@ NTSTATUS PcAddDevice(PDRIVER_OBJECT drv_obj, PDEVICE_OBJECT pdo) {
     RtlZeroMemory(ext, sizeof(PC_DEVICE_EXT));
     ext->is_control_device = FALSE;
     ext->self_dev = filter_dev;
+    ext->pdo = pdo;
     ext->volume_id = (pc_u32)(InterlockedIncrement(&g_next_volume_id) - 1);
     ext->enabled = 0;
     ext->mode = (LONG)PC_MODE_READ_ONLY;
@@ -1426,6 +1887,7 @@ VOID PcUnload(PDRIVER_OBJECT drv_obj) {
 
     RtlInitUnicodeString(&dos_name, PC_DOS_DEVICE_NAME);
     IoDeleteSymbolicLink(&dos_name);
+    PcSetDirtyBootFlag(0u);
     if (g_ctl_device != NULL) {
         IoDeleteDevice(g_ctl_device);
         g_ctl_device = NULL;
@@ -1440,6 +1902,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv_obj, PUNICODE_STRING reg_path) {
 
     InitializeListHead(&g_volume_list);
     KeInitializeSpinLock(&g_volume_list_lock);
+    g_dirty_boot_detected = PcCheckAndArmDirtyBoot();
 
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) {
         drv_obj->MajorFunction[i] = PcDispatchPassThrough;

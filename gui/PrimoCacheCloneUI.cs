@@ -53,6 +53,7 @@ namespace PrimoCacheCloneUI
         public const uint IOCTL_PC_DUMP_L1_INDEX = (0x22u << 16) | (0x808u << 2);
         public const uint IOCTL_PC_SET_READAHEAD = (0x22u << 16) | (0x809u << 2);
         public const uint IOCTL_PC_SET_EXCLUDES  = (0x22u << 16) | (0x80Au << 2);
+        public const uint IOCTL_PC_RELEASE_L1    = (0x22u << 16) | (0x80Bu << 2);
 
         public const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
         public const uint FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073;
@@ -90,6 +91,7 @@ namespace PrimoCacheCloneUI
             public ulong deferred_flushes;
             public uint l2_attached;
             public uint defer_latency_ms;
+            public ulong coalesced_write_blocks;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -98,7 +100,7 @@ namespace PrimoCacheCloneUI
             public uint volume_id;
             public uint enabled;
             public uint mode;
-            public uint reserved;
+            public uint drive_letter;
             public PC_CACHE_STATS stats;
         }
 
@@ -106,7 +108,7 @@ namespace PrimoCacheCloneUI
         public struct PC_VOLUME_LIST
         {
             public uint count;
-            public uint reserved;
+            public uint fail_safe_triggered;
             [MarshalAs(UnmanagedType.ByValArray, SizeConst = PC_MAX_VOLUMES)]
             public PC_VOLUME_INFO[] volumes;
         }
@@ -439,6 +441,7 @@ namespace PrimoCacheCloneUI
                             total.l2_capacity_blocks += s.l2_capacity_blocks;
                             total.dirty_blocks += s.dirty_blocks;
                             total.deferred_flushes += s.deferred_flushes;
+                            total.coalesced_write_blocks += s.coalesced_write_blocks;
                             if (s.l2_attached != 0) total.l2_attached = 1;
                             total.defer_latency_ms = s.defer_latency_ms;
                         }
@@ -616,7 +619,7 @@ namespace PrimoCacheCloneUI
         private readonly uint[] _blocks = { 4096, 8192, 16384, 32768, 65536, 131072 };
         private readonly uint[] _defers = { 500, 1000, 2000, 5000, 10000 };
 
-        public ConfigDialog(List<uint> volumeIds, uint defaultVolId)
+        public ConfigDialog(List<uint> volumeIds, uint defaultVolId, Dictionary<uint, string> volLabels)
         {
             Text = "Настройка L1-кэша и режима записи";
             Size = new Size(495, 430);
@@ -628,7 +631,11 @@ namespace PrimoCacheCloneUI
 
             var cmbVol = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(195, 19), Width = 260 };
             cmbVol.Items.Add("Все тома");
-            foreach (uint id in volumeIds) cmbVol.Items.Add("Том " + id);
+            foreach (uint id in volumeIds)
+            {
+                string lbl;
+                cmbVol.Items.Add(volLabels != null && volLabels.TryGetValue(id, out lbl) ? lbl : ("Том " + id));
+            }
             cmbVol.SelectedIndex = 0;
             int vIdx = volumeIds.IndexOf(defaultVolId);
             if (defaultVolId != 0xFFFFFFFFu && vIdx >= 0) cmbVol.SelectedIndex = vIdx + 1;
@@ -707,7 +714,7 @@ namespace PrimoCacheCloneUI
         public string SelectedNtPath { get; private set; }
         private readonly uint[] _sizesMb = { 64, 128, 256, 512, 1024, 2048, 4096 };
 
-        public L2AttachDialog(List<uint> volumeIds, uint defaultVolId)
+        public L2AttachDialog(List<uint> volumeIds, uint defaultVolId, Dictionary<uint, string> volLabels)
         {
             Text = "Подключение L2-кэша (M4, PCL2CACH)";
             Size = new Size(490, 285);
@@ -718,12 +725,39 @@ namespace PrimoCacheCloneUI
             Font = new Font("Segoe UI", 9.3f);
 
             var cmbVol = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(175, 19), Width = 280 };
-            foreach (uint id in volumeIds) cmbVol.Items.Add("Том " + id);
+            foreach (uint id in volumeIds)
+            {
+                string lbl;
+                cmbVol.Items.Add(volLabels != null && volLabels.TryGetValue(id, out lbl) ? lbl : ("Том " + id));
+            }
             if (cmbVol.Items.Count > 0) cmbVol.SelectedIndex = 0;
             int idx = volumeIds.IndexOf(defaultVolId);
             if (idx >= 0) cmbVol.SelectedIndex = idx;
 
-            var txtPath = new TextBox { Location = new Point(175, 59), Width = 280, Text = @"E:\l2_cache.bin", BackColor = Theme.CardBg, ForeColor = Theme.TextMain };
+            string defaultL2Path = @"D:\l2_cache.bin";
+            try
+            {
+                foreach (DriveInfo di in DriveInfo.GetDrives())
+                {
+                    if (di.IsReady && di.DriveType == DriveType.Fixed &&
+                        !di.Name.StartsWith("C:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        defaultL2Path = di.Name.TrimEnd('\\') + @"\l2_cache.bin";
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            var txtPath = new TextBox { Location = new Point(175, 59), Width = 242, Text = defaultL2Path, BackColor = Theme.CardBg, ForeColor = Theme.TextMain };
+            var btnBrowse = new Button { Text = "…", Location = new Point(422, 58), Size = new Size(33, 25), BackColor = Theme.CardBg, ForeColor = Theme.TextMain, FlatStyle = FlatStyle.Flat };
+            btnBrowse.Click += (s, e) =>
+            {
+                using (var sfd = new SaveFileDialog { FileName = "l2_cache.bin", Filter = "L2 Cache (*.bin)|*.bin|Все файлы (*.*)|*.*", OverwritePrompt = false })
+                {
+                    if (sfd.ShowDialog(this) == DialogResult.OK) txtPath.Text = sfd.FileName;
+                }
+            };
             var cmbSize = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(175, 99), Width = 280 };
             foreach (uint mb in _sizesMb) cmbSize.Items.Add(mb >= 1024 ? (mb / 1024) + " ГБ (" + mb + " МБ)" : mb + " МБ");
             cmbSize.SelectedIndex = 2;
@@ -747,7 +781,7 @@ namespace PrimoCacheCloneUI
             Controls.AddRange(new Control[]
             {
                 new Label { Text = "Том:", Location = new Point(20, 22), AutoSize = true }, cmbVol,
-                new Label { Text = "Файл L2-кэша:", Location = new Point(20, 62), AutoSize = true }, txtPath,
+                new Label { Text = "Файл L2-кэша:", Location = new Point(20, 62), AutoSize = true }, txtPath, btnBrowse,
                 new Label { Text = "Размер L2:", Location = new Point(20, 102), AutoSize = true }, cmbSize,
                 tip, btnOk, btnCancel
             });
@@ -808,6 +842,8 @@ namespace PrimoCacheCloneUI
         private int _lastReadAhead = 0;
         private ulong _prevReads = 0, _prevWrites = 0;
         private readonly List<uint> _lastVolIds = new List<uint>();
+        private readonly Dictionary<uint, string> _volLabels = new Dictionary<uint, string>();
+        private bool _failSafeShown = false;
 
         public MainForm()
         {
@@ -825,7 +861,7 @@ namespace PrimoCacheCloneUI
 
             // System Tray setup
             _tray.Icon = appIcon ?? SystemIcons.Shield;
-            _tray.Text = "PrimoCache Clone v0.5.0.0";
+            _tray.Text = "PrimoCache Clone v0.7.0.0";
             _tray.Visible = true;
             var trayMenu = new ContextMenu();
             trayMenu.MenuItems.Add("Открыть", (s, e) => RestoreFromTray());
@@ -850,21 +886,21 @@ namespace PrimoCacheCloneUI
             // 1. Top Header Bar (Argus style)
             var topBar = new Panel { Dock = DockStyle.Top, Height = 48, BackColor = Theme.BgBar };
             var picLogo = new PictureBox { Location = new Point(12, 10), Size = new Size(26, 26), SizeMode = PictureBoxSizeMode.Zoom, Image = appIcon != null ? appIcon.ToBitmap() : null };
-            var lblBrand = new Label { Text = "PrimoCache Clone", Font = new Font("Segoe UI", 11f, FontStyle.Bold), ForeColor = Theme.TextMain, Location = new Point(44, 12), AutoSize = true };
+            var lblBrand = new Label { Text = "PrimoCache Clone", Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), ForeColor = Theme.TextMain, Location = new Point(42, 13), AutoSize = true };
 
-            var searchWrap = new Panel { Location = new Point(250, 9), Size = new Size(330, 30), BackColor = Theme.CardBg };
+            var searchWrap = new Panel { Location = new Point(194, 9), Size = new Size(196, 30), BackColor = Theme.CardBg };
             searchWrap.Paint += (s, e) => { using (var p = new Pen(Theme.Border)) e.Graphics.DrawRectangle(p, 0, 0, searchWrap.Width - 1, searchWrap.Height - 1); };
             _txtSearch.BorderStyle = BorderStyle.None;
             _txtSearch.BackColor = Theme.CardBg;
             _txtSearch.ForeColor = Theme.TextMain;
-            _txtSearch.Location = new Point(10, 7);
-            _txtSearch.Width = 310;
+            _txtSearch.Location = new Point(8, 7);
+            _txtSearch.Width = 180;
             _txtSearch.TextChanged += (s, e) => { PollDriver(); LoadSystemDisks(); };
             searchWrap.Controls.Add(_txtSearch);
 
-            _btnTabOv = MakeTabBtn("Обзор", 600, true);
-            _btnTabEx = MakeTabBtn("Карта кэша", 682, false);
-            _btnTabPr = MakeTabBtn("Prefetch / Поток", 790, false);
+            _btnTabOv = MakeTabBtn("Обзор", 402, true);
+            _btnTabEx = MakeTabBtn("Карта кэша", 476, false);
+            _btnTabPr = MakeTabBtn("Prefetch / Поток", 584, false);
             _btnTabOv.Click += (s, e) => SwitchTab(0);
             _btnTabEx.Click += (s, e) => { SwitchTab(1); RefreshExplorer(); };
             _btnTabPr.Click += (s, e) => SwitchTab(2);
@@ -904,7 +940,7 @@ namespace PrimoCacheCloneUI
             // 3. Bottom Status Bar (Argus style)
             var statusBar = new Panel { Dock = DockStyle.Bottom, Height = 28, BackColor = Theme.BgBar };
             statusBar.Paint += (s, e) => { using (var p = new Pen(Theme.Border)) e.Graphics.DrawLine(p, 0, 0, statusBar.Width, 0); };
-            var sbVer = new Label { Text = " v0.5.0.0 ", BackColor = Theme.CardBg, ForeColor = Theme.TextDim, Font = new Font("Consolas", 8.2f), Location = new Point(10, 6), AutoSize = true };
+            var sbVer = new Label { Text = " v0.7.0.0 ", BackColor = Theme.CardBg, ForeColor = Theme.TextDim, Font = new Font("Consolas", 8.2f), Location = new Point(10, 6), AutoSize = true };
             _sbMeta.Location = new Point(92, 6); _sbMeta.AutoSize = true; _sbMeta.ForeColor = Theme.TextDim; _sbMeta.Font = new Font("Segoe UI", 8.2f);
             _sbMeta.Text = "Томов: 0   Dirty: 0   Blacklist: 0   Read-Ahead: 0 бл.";
 
@@ -949,18 +985,22 @@ namespace PrimoCacheCloneUI
             _inspHw.Location = new Point(12, 8); _inspHw.Size = new Size(258, 70); _inspHw.ForeColor = Theme.TextDim; _inspHw.Font = new Font("Segoe UI", 8.2f);
             drvCard.Controls.Add(_inspHw);
 
-            var bCfg = MakePillBtn("Настроить L1 / Режим…", Theme.Cyan, 14, 282); bCfg.Location = new Point(14, 416);
+            var bCfg = MakePillBtn("Настроить L1…", Theme.Cyan, 14, 136); bCfg.Location = new Point(14, 416);
+            var bVolToggle = MakePillBtn("Пауза / Вкл. том", Theme.Amber, 160, 136); bVolToggle.Location = new Point(160, 416);
             var bL2On = MakePillBtn("Подкл. L2…", Theme.Emerald, 14, 136); bL2On.Location = new Point(14, 452);
             var bL2Off = MakePillBtn("Откл. L2", Theme.Border, 160, 136); bL2Off.Location = new Point(160, 452);
             var bFlush = MakePillBtn("Сбросить кэш", Theme.Rose, 14, 136); bFlush.Location = new Point(14, 488);
             var bReset = MakePillBtn("Сброс стат.", Theme.Violet, 160, 136); bReset.Location = new Point(160, 488);
+            var bRelease = MakePillBtn("Откл. кэш и освоб. RAM (0 МБ)", Theme.Rose, 14, 282); bRelease.Location = new Point(14, 524);
             bCfg.Click += (s, e) => OnConfigure();
+            bVolToggle.Click += (s, e) => OnTogglePause();
             bL2On.Click += (s, e) => OnAttachL2();
             bL2Off.Click += (s, e) => OnDetachL2();
             bFlush.Click += (s, e) => OnSimpleAction(NativeMethods.IOCTL_PC_FLUSH_CACHE, "Сброс кэша");
             bReset.Click += (s, e) => OnSimpleAction(NativeMethods.IOCTL_PC_RESET_STATS, "Сброс статистики");
+            bRelease.Click += (s, e) => OnReleaseL1();
 
-            rightPanel.Controls.AddRange(new Control[] { _inspTitle, _tipCard, hwCard, drvCard, bCfg, bL2On, bL2Off, bFlush, bReset });
+            rightPanel.Controls.AddRange(new Control[] { _inspTitle, _tipCard, hwCard, drvCard, bCfg, bVolToggle, bL2On, bL2Off, bFlush, bReset, bRelease });
 
             // 5. Left Main Tabs Area
             var mainHost = new Panel { Dock = DockStyle.Fill, BackColor = Theme.BgCanvas, Padding = new Padding(12, 4, 8, 8) };
@@ -1030,7 +1070,7 @@ namespace PrimoCacheCloneUI
         private void BuildOverviewTab()
         {
             _tabOverview.Dock = DockStyle.Fill;
-            var volHdr = new Panel { Dock = DockStyle.Top, Height = 26, BackColor = Theme.BgCanvas };
+            var volHdr = new Panel { Dock = DockStyle.Top, Height = 30, BackColor = Theme.BgCanvas, Padding = new Padding(0, 2, 0, 2) };
             _lblVolHeader.Text = "ТОМА В ЯДРЕ";
             _lblVolHeader.Dock = DockStyle.Fill;
             _lblVolHeader.TextAlign = ContentAlignment.MiddleLeft;
@@ -1043,12 +1083,12 @@ namespace PrimoCacheCloneUI
             _chkHideHidden.AutoSize = true;
             _chkHideHidden.ForeColor = Theme.TextDim;
             _chkHideHidden.Font = new Font("Segoe UI", 8.0f);
-            _chkHideHidden.Location = new Point(4, 4);
+            _chkHideHidden.Location = new Point(4, 6);
             _chkHideHidden.CheckedChanged += (s, e) => PollDriver();
 
             var btnPauseHidden = MakePillBtn("Пауза скрытых", Theme.Amber, 156, 130);
-            btnPauseHidden.Height = 22;
-            btnPauseHidden.Location = new Point(156, 1);
+            btnPauseHidden.Height = 23;
+            btnPauseHidden.Location = new Point(156, 2);
             btnPauseHidden.Font = new Font("Segoe UI", 7.8f, FontStyle.Bold);
             btnPauseHidden.Click += (s, e) => OnPauseHiddenVolumes();
             volHdrRight.Controls.AddRange(new Control[] { _chkHideHidden, btnPauseHidden });
@@ -1136,7 +1176,8 @@ namespace PrimoCacheCloneUI
             };
             bar.Controls.AddRange(new Control[] { btnRef, _cmbNtfsDrive, btnNtfs, legendPanel });
 
-            _lblLegendCounts.Dock = DockStyle.Top; _lblLegendCounts.Height = 18;
+            _lblLegendCounts.Dock = DockStyle.Top; _lblLegendCounts.Height = 22;
+            _lblLegendCounts.TextAlign = ContentAlignment.MiddleLeft;
             _lblLegendCounts.ForeColor = Theme.TextDim; _lblLegendCounts.Font = new Font("Segoe UI", 8f);
             _lblLegendCounts.Text = "Нажмите «Обновить карту» или «Показать файлы (NTFS)».";
 
@@ -1321,20 +1362,23 @@ namespace PrimoCacheCloneUI
 
             lv.DrawItem += (s, e) =>
             {
+                // Intentionally empty in Details view: DrawSubItem paints each cell
+                // so Windows hover partial-repaints never erase subitem text.
+            };
+
+            lv.DrawSubItem += (s, e) =>
+            {
                 Color rowBg = e.Item.Selected ? selBg : ((e.ItemIndex % 2 == 1) ? stripeBg : Theme.CardBg);
                 using (var bg = new SolidBrush(rowBg))
                     e.Graphics.FillRectangle(bg, e.Bounds);
-                if (e.Item.Selected)
+                if (e.ColumnIndex == 0 && e.Item.Selected)
                 {
                     using (var bar = new SolidBrush(accent))
                         e.Graphics.FillRectangle(bar, e.Bounds.Left, e.Bounds.Top + 1, 3, e.Bounds.Height - 2);
                 }
                 using (var lp = new Pen(lineCol, 1))
                     e.Graphics.DrawLine(lp, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
-            };
 
-            lv.DrawSubItem += (s, e) =>
-            {
                 string txt = e.SubItem.Text ?? "";
                 Color fg = e.Item.ForeColor;
                 var tr = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 12), e.Bounds.Height);
@@ -1372,6 +1416,15 @@ namespace PrimoCacheCloneUI
 
                 TextRenderer.DrawText(e.Graphics, txt, lv.Font, tr, fg,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            };
+
+            lv.Resize += (s, e) =>
+            {
+                if (lv.Columns.Count == 0) return;
+                int used = 0;
+                for (int i = 0; i < lv.Columns.Count - 1; i++) used += lv.Columns[i].Width;
+                int rem = lv.ClientSize.Width - used;
+                if (rem > 60) lv.Columns[lv.Columns.Count - 1].Width = rem;
             };
         }
 
@@ -1561,10 +1614,17 @@ namespace PrimoCacheCloneUI
             }
         }
 
+        private uint GetActiveVolumeId()
+        {
+            if (_volList.SelectedItems.Count > 0) return (uint)_volList.SelectedItems[0].Tag;
+            if (_volList.Items.Count > 0) return (uint)_volList.Items[0].Tag;
+            return _lastVolIds.Count > 0 ? _lastVolIds[0] : 0u;
+        }
+
         private void ResolveExplorerFiles()
         {
             if (!_connected || _lastVolIds.Count == 0 || _cmbNtfsDrive.SelectedItem == null) return;
-            uint vol = _volList.SelectedItems.Count > 0 ? (uint)_volList.SelectedItems[0].Tag : _lastVolIds[0];
+            uint vol = GetActiveVolumeId();
             string drv = _cmbNtfsDrive.SelectedItem.ToString();
             _lblLegendCounts.Text = "Определение файлов NTFS на " + drv + " ...";
 
@@ -1593,7 +1653,7 @@ namespace PrimoCacheCloneUI
         private void RefreshExplorer()
         {
             if (!_connected || _lastVolIds.Count == 0) return;
-            uint vol = _volList.SelectedItems.Count > 0 ? (uint)_volList.SelectedItems[0].Tag : _lastVolIds[0];
+            uint vol = GetActiveVolumeId();
             NativeMethods.PC_DUMP_RESPONSE resp;
             int err;
             if (!NativeMethods.TryDumpL1(vol, out resp, out err))
@@ -1633,8 +1693,8 @@ namespace PrimoCacheCloneUI
             _dumpList.EndUpdate();
             if (!_lblLegendCounts.Text.StartsWith("Определено файлов"))
             {
-                _lblLegendCounts.Text = string.Format("Показано {0} из {1} блоков: горячих {2}, чистых {3}, dirty {4}.",
-                    resp.returned_count, resp.total_valid, hot, clean, dirty);
+                _lblLegendCounts.Text = string.Format("Том {0}: показано {1} из {2} блоков — горячих {3}, чистых {4}, dirty {5}.",
+                    vol, resp.returned_count, resp.total_valid, hot, clean, dirty);
             }
         }
 
@@ -1680,8 +1740,18 @@ namespace PrimoCacheCloneUI
         private void OnConfigure()
         {
             if (!_connected) { MessageBox.Show("Драйвер не загружен.", "PrimoCache Clone"); return; }
-            uint defVol = _volList.SelectedItems.Count > 0 ? (uint)_volList.SelectedItems[0].Tag : 0xFFFFFFFFu;
-            using (var dlg = new ConfigDialog(_lastVolIds, defVol))
+            var vols = new List<uint>();
+            foreach (uint id in _lastVolIds)
+            {
+                if (_chkHideHidden.Checked && _hiddenVolIds.Contains(id)) continue;
+                vols.Add(id);
+            }
+            if (vols.Count == 0) vols.AddRange(_lastVolIds);
+
+            uint defVol = _volList.SelectedItems.Count > 0
+                ? (uint)_volList.SelectedItems[0].Tag
+                : (vols.Count > 0 ? vols[0] : 0xFFFFFFFFu);
+            using (var dlg = new ConfigDialog(vols, defVol, _volLabels))
             {
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
@@ -1701,8 +1771,16 @@ namespace PrimoCacheCloneUI
         private void OnAttachL2()
         {
             if (!_connected || _lastVolIds.Count == 0) return;
-            uint defVol = _volList.SelectedItems.Count > 0 ? (uint)_volList.SelectedItems[0].Tag : _lastVolIds[0];
-            using (var dlg = new L2AttachDialog(_lastVolIds, defVol))
+            var vols = new List<uint>();
+            foreach (uint id in _lastVolIds)
+            {
+                if (_chkHideHidden.Checked && _hiddenVolIds.Contains(id)) continue;
+                vols.Add(id);
+            }
+            if (vols.Count == 0) vols.AddRange(_lastVolIds);
+
+            uint defVol = GetActiveVolumeId();
+            using (var dlg = new L2AttachDialog(vols, defVol, _volLabels))
             {
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
@@ -1711,10 +1789,35 @@ namespace PrimoCacheCloneUI
                     {
                         volume_id = dlg.SelectedVolumeId, capacity_mb = dlg.SelectedCapacityMb, path = dlg.SelectedNtPath
                     }, out err))
-                        MessageBox.Show("Ошибка подключения L2 (код " + err + ").", "L2-кэш", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show("Ошибка подключения L2 (код " + err + ")." + (err == 3 ? "\nПуть не найден — проверь букву диска (например, D:\\l2_cache.bin)." : ""), "L2-кэш", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     PollDriver();
                 }
             }
+        }
+
+        private void OnReleaseL1()
+        {
+            if (!_connected) return;
+            if (_volList.SelectedItems.Count == 0)
+            {
+                MessageBox.Show("Сначала выбери том в таблице.", "Выгрузка кэша", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            uint vol = (uint)_volList.SelectedItems[0].Tag;
+            var res = MessageBox.Show(
+                "Отключить кэш на Том " + vol + ", сбросить все Dirty-блоки и полностью освободить L1 RAM (0 МБ)?\n\nВернуть можно в любой момент кнопкой «Настроить L1…».",
+                "Отключить кэш (0 МБ)",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question
+            );
+            if (res != DialogResult.Yes) return;
+            int err;
+            if (!NativeMethods.SendStruct(NativeMethods.IOCTL_PC_RELEASE_L1,
+                new NativeMethods.PC_L2_DETACH_REQUEST { volume_id = vol }, out err))
+            {
+                MessageBox.Show("Ошибка выгрузки L1 (код " + err + ").\nНужен драйвер v0.6.2.0.", "Выгрузка кэша", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            PollDriver();
         }
 
         private void OnDetachL2()
@@ -1818,6 +1921,18 @@ namespace PrimoCacheCloneUI
             int selIdx = _volList.SelectedIndices.Count > 0 ? _volList.SelectedIndices[0] : -1;
             _lastVolIds.Clear();
             _hiddenVolIds.Clear();
+            _volLabels.Clear();
+
+            if (list.fail_safe_triggered != 0 && !_failSafeShown)
+            {
+                _failSafeShown = true;
+                MessageBox.Show(
+                    "Обнаружено аварийное выключение (DirtyBoot).\nРежим Defer-Write автоматически откатился в безопасный ReadWrite (Write-Through).",
+                    "Fail-Safe защита",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning
+                );
+            }
 
             ulong maxIo = 0;
             for (int i = 0; i < list.count && i < NativeMethods.PC_MAX_VOLUMES; i++)
@@ -1843,7 +1958,7 @@ namespace PrimoCacheCloneUI
                 double usedMb = (s.valid_blocks * s.block_size) / 1048576.0;
                 ulong io = s.read_requests + s.write_requests;
                 bool isService = (list.count > 1) && (s.l2_attached == 0) && (s.dirty_blocks == 0)
-                    && (s.capacity_blocks == 0 || (usedMb < 2.0 && maxIo > 0 && io * 10 < maxIo));
+                    && (s.capacity_blocks == 0 || (!en && s.valid_blocks == 0));
                 if (isService)
                 {
                     _hiddenVolIds.Add(v.volume_id);
@@ -1852,7 +1967,11 @@ namespace PrimoCacheCloneUI
 
                 if (en) anyEnabled = true;
 
-                string vName = isService ? ("Том " + v.volume_id + " (служ.)") : ("Том " + v.volume_id);
+                string vName = v.drive_letter >= (uint)'A' && v.drive_letter <= (uint)'Z'
+                    ? string.Format("Том {0} ({1}:)", v.volume_id, (char)v.drive_letter)
+                    : ("Том " + v.volume_id);
+                _volLabels[v.volume_id] = vName;
+                if (isService) vName += " (служ.)";
                 if (filter.Length > 0 && vName.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0 && ModeLabel(v.mode).IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0)
                     continue;
 
@@ -1894,6 +2013,7 @@ namespace PrimoCacheCloneUI
                 shownTotal.l2_capacity_blocks += s.l2_capacity_blocks;
                 shownTotal.dirty_blocks += s.dirty_blocks;
                 shownTotal.deferred_flushes += s.deferred_flushes;
+                shownTotal.coalesced_write_blocks += s.coalesced_write_blocks;
                 if (s.l2_attached != 0) shownTotal.l2_attached = 1;
             }
             if (selIdx >= 0 && selIdx < _volList.Items.Count) _volList.Items[selIdx].Selected = true;
@@ -1918,14 +2038,15 @@ namespace PrimoCacheCloneUI
             _prevReads = statsSrc.read_requests;
             _prevWrites = statsSrc.write_requests;
 
+            double tbwSavedMb = (statsSrc.coalesced_write_blocks * statsSrc.block_size) / 1048576.0;
             _cardHit.Push((float)totalHr, totalHr.ToString("0.0") + "%", "Hits: " + totalHits.ToString("N0"), "100%");
             _cardRam.Push((float)totalUsedMb, totalUsedMb.ToString("0.0") + " MB", totalCapMb.ToString("0") + " MB всего", totalCapMb.ToString("0") + " MB");
             _cardL2.Push((float)(statsSrc.l2_read_hits + statsSrc.dirty_blocks), statsSrc.l2_attached != 0 ? "L2 ON" : "L2 OFF", "Dirty: " + statsSrc.dirty_blocks + "  L2 hits: " + statsSrc.l2_read_hits, "M4/M5");
             _cardRd.Push((float)rdRate, rdRate.ToString("0") + "/s", "Всего: " + statsSrc.read_requests.ToString("N0"), "Чтение");
-            _cardWr.Push((float)wrRate, wrRate.ToString("0") + "/s", "Вытесн.: " + statsSrc.evictions.ToString("N0"), "Запись");
+            _cardWr.Push((float)wrRate, wrRate.ToString("0") + "/s", string.Format("TBW −{0:0.0} MB • Выт.: {1:N0}", tbwSavedMb, statsSrc.evictions), "Запись");
 
-            _sbMeta.Text = string.Format("Томов: {0} (скрыто: {1})   Dirty: {2}   Blacklist: {3}   Read-Ahead: {4} бл.",
-                _volList.Items.Count, _chkHideHidden.Checked ? _hiddenVolIds.Count : 0, statsSrc.dirty_blocks, _lastBlacklistCount, _lastReadAhead);
+            _sbMeta.Text = string.Format("Томов: {0} (скрыто: {1})   Dirty: {2}   TBW −{3:0.0} MB   Blacklist: {4}   RA: {5} бл.",
+                _volList.Items.Count, _chkHideHidden.Checked ? _hiddenVolIds.Count : 0, statsSrc.dirty_blocks, tbwSavedMb, _lastBlacklistCount, _lastReadAhead);
             _tray.Text = string.Format("PrimoCache Clone — {0:0.0}% hit", totalHr);
             if (_volList.SelectedItems.Count > 0) UpdateInspector();
             else
@@ -1937,8 +2058,8 @@ namespace PrimoCacheCloneUI
                     "Промахов:      " + statsSrc.read_misses.ToString("N0") + "\n" +
                     "Всего записей: " + statsSrc.write_requests.ToString("N0") + "\n" +
                     "Сбросов TRIM:  " + statsSrc.trim_invalidations.ToString("N0") + "\n" +
-                    "Вытеснений:    " + statsSrc.evictions.ToString("N0") + "\n" +
-                    "Dirty / Flush: " + statsSrc.dirty_blocks + " / " + statsSrc.deferred_flushes;
+                    "Dirty / Flush: " + statsSrc.dirty_blocks + " / " + statsSrc.deferred_flushes + "\n" +
+                    "Сэкономл. TBW: " + tbwSavedMb.ToString("0.0") + " МБ";
             }
         }
 

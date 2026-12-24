@@ -66,6 +66,11 @@ int main(void) {
     memset(block, 0x99, sizeof(block));
     assert(pc_l1_insert_ex(&cache, 99, block, 1, 500, NULL, NULL, NULL) == -1);
 
+    /* Overwrite still-dirty (not in flight) block 21 -> counts as coalesced TBW write */
+    memset(block, 0x55, sizeof(block));
+    assert(pc_l1_insert_ex(&cache, 21, block, 1, 160, NULL, NULL, NULL) == 0);
+    assert(pc_l1_dirty_count(&cache) == 4);
+
     /* Not due yet at t=200 with latency=500 */
     assert(pc_l1_claim_due_dirty(&cache, 200, 500, 0, &victim_id, &write_seq, out) == 0);
 
@@ -89,6 +94,7 @@ int main(void) {
 
     pc_l1_get_stats(&cache, &stats);
     assert(stats.deferred_flushes == 1);
+    assert(stats.coalesced_write_blocks == 1);
 
     /* Clean flush preserves the 3 remaining dirty blocks */
     pc_l1_flush_all(&cache);
