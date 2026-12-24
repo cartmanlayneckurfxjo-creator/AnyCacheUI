@@ -45,6 +45,8 @@ gcc -Wall -Wextra -std=c11 driver/tools/pcctl.c -o driver/build/pcctl.exe
 ## 4. Stage VM Package
 ```powershell
 Copy-Item -Force driver\build\primocache_filter.sys, driver\build\pkg\primocache_filter.cat, driver\primocache_filter.inf, driver\build\PrimoCacheCloneUI.exe, driver\build\pcctl.exe, driver\build\PrimoCacheCloneTest.cer D:\pc_test\
+# Build Portable & Setup ZIP archives into D:\pc_test\
+.\installer\build_packages.ps1
 ```
 
 ## 5. Update Running Boot-Start Driver in VM
@@ -69,3 +71,6 @@ if (Test-Path $dst) {
 - **`infverif` `1230`/`1322`/`1321`**: Keep `[SourceDisksNames]` and `[SourceDisksFiles]` in `primocache_filter.inf`; run `infverif.exe /v` (omit `/w` for desktop legacy Volume UpperFilters).
 - **Missing signature error on VM install**: Always generate and SHA256-sign `primocache_filter.cat` via `Inf2Cat.exe` + `signtool.exe`.
 - **`cmd /c` multiline failures**: In PowerShell build scripts, write a temporary `.cmd` file and clean it up in `finally`.
+- **WDK undeclared APIs (`C4013`/`C4047`)**: Never ignore undeclared-function warnings in kernel C code; e.g. `IoGetDeviceAttachmentBaseRef` is undeclared in `<ntddk.h>` and truncates 64-bit `PDEVICE_OBJECT` to 32-bit `int` (BSOD). Save `ext->pdo = pdo;` in `PcAddDevice` instead.
+- **`FSCTL_LOOKUP_STREAM_FROM_CLUSTER` header size**: `LOOKUP_STREAM_FROM_CLUSTER_OUTPUT` header is **8 bytes**, not 12 (`entryOff >= 8`), and requires `FILE_FLAG_BACKUP_SEMANTICS`.
+- **Benchmark mismatch (`64 MiB` vs `1 GB`)**: `PC_MAX_CACHED_IRP_BLOCKS = 256` caps the L1 fast-path at `1 MiB` (4 KB blocks). Benchmarks larger than L1 (e.g. AS SSD `1 GB` on `128 MB` L1) overflow straight to disk.

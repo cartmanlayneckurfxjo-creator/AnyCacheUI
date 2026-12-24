@@ -34,6 +34,9 @@ typedef wchar_t pc_wchar;
 #define PC_MODE_READ_WRITE   1u /* Write-Through: immediate disk write + L1 populate on success */
 #define PC_MODE_DEFER_WRITE  2u /* M5 Write-Back: buffered in L1, flushed by worker thread */
 
+#define PC_FLUSH_NATIVE      0u /* Burst flush due dirty blocks */
+#define PC_FLUSH_AVERAGING   1u /* Smooth small-batch flush to avoid stalls */
+
 #define IOCTL_PC_GET_STATS     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_PC_RESET_STATS   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_PC_FLUSH_CACHE   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -46,6 +49,7 @@ typedef wchar_t pc_wchar;
 #define IOCTL_PC_SET_READAHEAD CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_PC_SET_EXCLUDES  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80A, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_PC_RELEASE_L1    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80B, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_PC_FLUSH_DIRTY   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80C, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 typedef struct _PC_CACHE_STATS {
     pc_u64 read_requests;
@@ -99,7 +103,15 @@ typedef struct _PC_CONFIG_REQUEST {
     pc_u32 mode;                   /* PC_MODE_READ_ONLY / PC_MODE_READ_WRITE / PC_MODE_DEFER_WRITE */
     pc_u32 defer_latency_ms;       /* M5: 100 .. 60000 ms (0 = default 2000 ms) */
     pc_u32 acknowledge_defer_risk; /* M5: must be 1 to enable PC_MODE_DEFER_WRITE */
+    pc_u32 flush_mode;             /* v0.8.0.0: PC_FLUSH_NATIVE / PC_FLUSH_AVERAGING */
+    pc_u32 write_quota_pct;        /* v0.8.0.0: 0 = 100% (unlimited), else 10..100 */
 } PC_CONFIG_REQUEST, *PPC_CONFIG_REQUEST;
+
+/* v0.8.0.0: Drain dirty blocks without invalidating clean L1 read cache */
+typedef struct _PC_FLUSH_DIRTY_REQUEST {
+    pc_u32 volume_id;              /* 0xFFFFFFFF = all volumes */
+    pc_u32 reserved;
+} PC_FLUSH_DIRTY_REQUEST, *PPC_FLUSH_DIRTY_REQUEST;
 
 typedef struct _PC_L2_ATTACH_REQUEST {
     pc_u32 volume_id;

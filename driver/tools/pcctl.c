@@ -7,10 +7,11 @@
 #include "../include/pc_ioctl.h"
 
 static void print_usage(const char *prog) {
-    printf("Usage: %s <stats|reset|flush|l2-attach|l2-detach|help>\n", prog);
+    printf("Usage: %s <stats|reset|flush|flush-dirty|l2-attach|l2-detach|help>\n", prog);
     printf("  stats                           - Query L1/L2/Defer-Write statistics\n");
     printf("  reset                           - Reset cache counters\n");
     printf("  flush                           - Drain dirty blocks and flush clean L1/L2 metadata\n");
+    printf("  flush-dirty [vol|all]           - Drain dirty blocks while keeping clean L1 read cache\n");
     printf("  l2-attach <vol> <mb> <nt_path>  - Attach L2 cache file (e.g. \\\\??\\\\E:\\\\l2.bin)\n");
     printf("  l2-detach <vol|all>             - Detach L2 cache cleanly\n");
     printf("  help                            - Show this help message\n");
@@ -190,6 +191,28 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "flush") == 0) {
         return cmd_simple_ioctl(IOCTL_PC_FLUSH_CACHE, "IOCTL_PC_FLUSH_CACHE");
+    }
+    if (strcmp(argv[1], "flush-dirty") == 0) {
+        PC_FLUSH_DIRTY_REQUEST req;
+        req.volume_id = 0xFFFFFFFFu;
+        req.reserved = 0u;
+        if (argc >= 3 && strcmp(argv[2], "all") != 0) {
+            req.volume_id = (pc_u32)strtoul(argv[2], NULL, 10);
+        }
+        HANDLE h = open_ctl_device();
+        if (h == INVALID_HANDLE_VALUE) {
+            return 1;
+        }
+        DWORD returned = 0;
+        BOOL ok = DeviceIoControl(h, IOCTL_PC_FLUSH_DIRTY, &req, (DWORD)sizeof(req), NULL, 0, &returned, NULL);
+        DWORD err = ok ? 0 : GetLastError();
+        CloseHandle(h);
+        if (!ok) {
+            fprintf(stderr, "IOCTL_PC_FLUSH_DIRTY failed (err=%lu)\n", (unsigned long)err);
+            return 1;
+        }
+        printf("IOCTL_PC_FLUSH_DIRTY OK\n");
+        return 0;
     }
     if (strcmp(argv[1], "l2-attach") == 0 && argc >= 5) {
         return cmd_l2_attach(argv[2], argv[3], argv[4]);

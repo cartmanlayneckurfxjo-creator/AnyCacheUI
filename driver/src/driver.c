@@ -55,6 +55,9 @@ typedef struct _PC_DEVICE_EXT {
     /* v0.7.0.0: cached DOS drive letter ('C', 'D', ...) or 0 */
     pc_u32 drive_letter;
     BOOLEAN l2_autoload_attempted;
+    /* v0.8.0.0: Defer-Write averaging flush & L1 write quota */
+    LONG flush_mode;      /* PC_FLUSH_NATIVE / PC_FLUSH_AVERAGING */
+    LONG write_quota_pct; /* 10..100 (default 30) */
 } PC_DEVICE_EXT, *PPC_DEVICE_EXT;
 
 static PDEVICE_OBJECT g_ctl_device = NULL;
@@ -158,7 +161,9 @@ static VOID PcSaveVolumeConfig(
     pc_u32 block_size,
     pc_u32 l1_size_mb,
     pc_u32 mode,
-    pc_u32 defer_latency_ms
+    pc_u32 defer_latency_ms,
+    pc_u32 flush_mode,
+    pc_u32 write_quota_pct
 ) {
     WCHAR sub[32];
     HANDLE key = NULL;
@@ -171,6 +176,8 @@ static VOID PcSaveVolumeConfig(
         (void)PcRegWriteDword(key, L"L1SizeMB", l1_size_mb);
         (void)PcRegWriteDword(key, L"Mode", mode);
         (void)PcRegWriteDword(key, L"DeferLatencyMs", defer_latency_ms);
+        (void)PcRegWriteDword(key, L"FlushMode", flush_mode);
+        (void)PcRegWriteDword(key, L"WriteQuotaPct", write_quota_pct);
         (void)PcRegWriteDword(key, L"Released", 0u);
         ZwClose(key);
     }
@@ -209,6 +216,8 @@ static BOOLEAN PcLoadVolumeConfig(
     pc_u32 *out_mode,
     pc_u32 *out_defer_ms,
     pc_u32 *out_ra_blocks,
+    pc_u32 *out_flush_mode,
+    pc_u32 *out_write_quota_pct,
     BOOLEAN *out_released
 ) {
     WCHAR sub[32];
@@ -218,6 +227,8 @@ static BOOLEAN PcLoadVolumeConfig(
     pc_u32 mode = PC_MODE_READ_ONLY;
     pc_u32 defer_ms = PC_DEFER_DEFAULT_LATENCY_MS;
     pc_u32 ra = 0u;
+    pc_u32 flush_mode = PC_FLUSH_NATIVE;
+    pc_u32 write_quota = 30u;
     pc_u32 released = 0u;
     BOOLEAN loaded = FALSE;
 
@@ -235,6 +246,8 @@ static BOOLEAN PcLoadVolumeConfig(
         (void)PcRegReadDword(key, L"Mode", &mode);
         (void)PcRegReadDword(key, L"DeferLatencyMs", &defer_ms);
         (void)PcRegReadDword(key, L"ReadAheadBlocks", &ra);
+        (void)PcRegReadDword(key, L"FlushMode", &flush_mode);
+        (void)PcRegReadDword(key, L"WriteQuotaPct", &write_quota);
         (void)PcRegReadDword(key, L"Released", &released);
         ZwClose(key);
     }
@@ -251,11 +264,17 @@ static BOOLEAN PcLoadVolumeConfig(
     if (mode > PC_MODE_DEFER_WRITE) {
         mode = PC_MODE_READ_ONLY;
     }
+    if (flush_mode != PC_FLUSH_AVERAGING) {
+        flush_mode = PC_FLUSH_NATIVE;
+    }
+    if (write_quota < 10u || write_quota > 100u) {
+        write_quota = 30u;
+    }
     /* Fail-safe: roll back Defer-Write to safe Write-Through after unclean shutdown. */
     if (g_dirty_boot_detected && mode == PC_MODE_DEFER_WRITE) {
         mode = PC_MODE_READ_WRITE;
         g_fail_safe_triggered = TRUE;
-        PcSaveVolumeConfig(volume_id, bs, mb, mode, defer_ms);
+        PcSaveVolumeConfig(volume_id, bs, mb, mode, defer_ms, flush_mode, write_quota);
     }
     if (ra > 16u) {
         ra = 16u;
@@ -272,6 +291,12 @@ static BOOLEAN PcLoadVolumeConfig(
     *out_mode = mode;
     *out_defer_ms = defer_ms;
     *out_ra_blocks = ra;
+    if (out_flush_mode != NULL) {
+        *out_flush_mode = flush_mode;
+    }
+    if (out_write_quota_pct != NULL) {
+        *out_write_quota_pct = write_quota;
+    }
     return loaded;
 }
 
@@ -510,6 +535,23 @@ static VOID PcDrainDirtyBlocks(PPC_DEVICE_EXT ext, BOOLEAN force_all) {
         KeReleaseSpinLock(&ext->cache_lock, old_irql);
         return;
     }
+    if (!force_all && InterlockedCompareExchange(&ext->flush_mode, 0, 0) == (LONG)PC_FLUSH_AVERAGING) {
+        pc_u32 dirty_now = pc_l1_dirty_count(&ext->l1_cache);
+        pc_u32 cap_now = ext->l1_cache.capacity_blocks;
+        pc_u32 quota_pct = (pc_u32)InterlockedCompareExchange(&ext->write_quota_pct, 0, 0);
+        BOOLEAN urgent = (quota_pct >= 10u && quota_pct < 100u &&
+                          dirty_now >= (pc_u32)(((pc_u64)cap_now * (pc_u64)quota_pct) / 100ULL));
+        if (!urgent) {
+            pc_u32 avg_batch = dirty_now / 4u;
+            if (avg_batch < 16u) {
+                avg_batch = 16u;
+            }
+            if (avg_batch > 256u) {
+                avg_batch = 256u;
+            }
+            max_batch = avg_batch;
+        }
+    }
     KeReleaseSpinLock(&ext->cache_lock, old_irql);
 
     if (bs == 0) {
@@ -571,9 +613,14 @@ static VOID PcDrainDirtyBlocks(PPC_DEVICE_EXT ext, BOOLEAN force_all) {
 static VOID PcFlusherThreadRoutine(PVOID context) {
     PPC_DEVICE_EXT ext = (PPC_DEVICE_EXT)context;
     LARGE_INTEGER timeout;
-    timeout.QuadPart = -100LL * 10000LL; /* 100 ms */
 
     while (InterlockedCompareExchange(&ext->flusher_stop, 0, 0) == 0) {
+        LONGLONG wait_ms = 100LL;
+        if (InterlockedCompareExchange(&ext->flush_mode, 0, 0) == (LONG)PC_FLUSH_AVERAGING) {
+            LONGLONG avg_ms = (LONGLONG)ext->defer_cfg.defer_latency_ms / 4LL;
+            wait_ms = (avg_ms < 100LL) ? 100LL : avg_ms;
+        }
+        timeout.QuadPart = -wait_ms * 10000LL;
         KeWaitForSingleObject(&ext->flush_event, Executive, KernelMode, FALSE, &timeout);
         BOOLEAN force = (InterlockedExchange(&ext->flush_force, 0) != 0);
         if (InterlockedCompareExchange(&ext->flusher_stop, 0, 0) != 0) {
@@ -997,37 +1044,46 @@ NTSTATUS PcDispatchWrite(PDEVICE_OBJECT dev_obj, PIRP irp) {
                 BOOLEAN buffered_all = TRUE;
                 pc_u32 dirty_now = 0;
                 pc_u32 cap_now = 0;
+                pc_u32 quota_pct = (pc_u32)InterlockedCompareExchange(&ext->write_quota_pct, 0, 0);
 
                 KeAcquireSpinLock(&ext->cache_lock, &old_irql);
                 if (ext->cache_initialized && ext->l1_cache.block_size == bs) {
-                    ext->l1_cache.stats.write_requests++;
-                    for (ULONG i = 0; i < num_blocks; ++i) {
-                        int rc = pc_l1_insert_ex(
-                            &ext->l1_cache,
-                            start_block + i,
-                            sys_buf + ((SIZE_T)i * (SIZE_T)bs),
-                            1,
-                            now_ms,
-                            NULL,
-                            NULL,
-                            NULL
-                        );
-                        if (rc != 0) {
-                            buffered_all = FALSE;
-                            /* Invalidate blocks not buffered before falling through. */
-                            for (ULONG j = i; j < num_blocks; ++j) {
-                                pc_l1_invalidate_range(
-                                    &ext->l1_cache,
-                                    (start_block + j) * (pc_u64)bs,
-                                    bs,
-                                    0
-                                );
-                            }
-                            break;
-                        }
-                    }
                     dirty_now = pc_l1_dirty_count(&ext->l1_cache);
                     cap_now = ext->l1_cache.capacity_blocks;
+                    if (quota_pct >= 10u && quota_pct < 100u &&
+                        dirty_now >= (pc_u32)(((pc_u64)cap_now * (pc_u64)quota_pct) / 100ULL)) {
+                        buffered_all = FALSE;
+                        pc_l1_invalidate_range(&ext->l1_cache, offset, len, 0);
+                    } else {
+                        ext->l1_cache.stats.write_requests++;
+                        for (ULONG i = 0; i < num_blocks; ++i) {
+                            int rc = pc_l1_insert_ex(
+                                &ext->l1_cache,
+                                start_block + i,
+                                sys_buf + ((SIZE_T)i * (SIZE_T)bs),
+                                1,
+                                now_ms,
+                                NULL,
+                                NULL,
+                                NULL
+                            );
+                            if (rc != 0) {
+                                buffered_all = FALSE;
+                                /* Invalidate blocks not buffered before falling through. */
+                                for (ULONG j = i; j < num_blocks; ++j) {
+                                    pc_l1_invalidate_range(
+                                        &ext->l1_cache,
+                                        (start_block + j) * (pc_u64)bs,
+                                        bs,
+                                        0
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                        dirty_now = pc_l1_dirty_count(&ext->l1_cache);
+                        cap_now = ext->l1_cache.capacity_blocks;
+                    }
                 } else {
                     buffered_all = FALSE;
                 }
@@ -1312,12 +1368,26 @@ NTSTATUS PcDispatchDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp) {
             break;
 
         case IOCTL_PC_CONFIGURE:
-            if (sp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(PC_CONFIG_REQUEST) &&
+            if (sp->Parameters.DeviceIoControl.InputBufferLength >= 24u &&
                 irp->AssociatedIrp.SystemBuffer != NULL) {
                 PPC_CONFIG_REQUEST req = (PPC_CONFIG_REQUEST)irp->AssociatedIrp.SystemBuffer;
                 pc_u32 bs = req->block_size;
                 pc_u32 mb = req->l1_size_mb;
                 pc_u32 mode = req->mode;
+                pc_u32 flush_mode = PC_FLUSH_NATIVE;
+                pc_u32 write_quota = 30u;
+
+                if (sp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(PC_CONFIG_REQUEST)) {
+                    flush_mode = (req->flush_mode == PC_FLUSH_AVERAGING) ? PC_FLUSH_AVERAGING : PC_FLUSH_NATIVE;
+                    if (req->write_quota_pct == 0u) {
+                        write_quota = 100u;
+                    } else if (req->write_quota_pct >= 10u && req->write_quota_pct <= 100u) {
+                        write_quota = req->write_quota_pct;
+                    } else {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+                }
 
                 if (bs < 4096u || bs > 524288u || (bs & (bs - 1u)) != 0 || mb < 4u || mb > 4096u ||
                     (mode != PC_MODE_READ_ONLY &&
@@ -1379,6 +1449,8 @@ NTSTATUS PcDispatchDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp) {
                     targets[i]->l1_cache = new_cache;
                     targets[i]->cache_initialized = TRUE;
                     InterlockedExchange(&targets[i]->mode, (LONG)mode);
+                    InterlockedExchange(&targets[i]->flush_mode, (LONG)flush_mode);
+                    InterlockedExchange(&targets[i]->write_quota_pct, (LONG)write_quota);
                     InterlockedExchange(&targets[i]->enabled, 1);
                     KeReleaseSpinLock(&targets[i]->cache_lock, cache_irql);
 
@@ -1390,7 +1462,9 @@ NTSTATUS PcDispatchDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp) {
                         bs,
                         mb,
                         mode,
-                        targets[i]->defer_cfg.defer_latency_ms
+                        targets[i]->defer_cfg.defer_latency_ms,
+                        flush_mode,
+                        write_quota
                     );
                 }
             } else {
@@ -1593,6 +1667,22 @@ NTSTATUS PcDispatchDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp) {
             break;
         }
 
+        case IOCTL_PC_FLUSH_DIRTY: {
+            if (sp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(PC_FLUSH_DIRTY_REQUEST) &&
+                irp->AssociatedIrp.SystemBuffer != NULL) {
+                PPC_FLUSH_DIRTY_REQUEST req = (PPC_FLUSH_DIRTY_REQUEST)irp->AssociatedIrp.SystemBuffer;
+                PPC_DEVICE_EXT targets[PC_MAX_VOLUMES];
+                ULONG count = PcCollectTargets(req->volume_id, targets);
+                for (ULONG i = 0; i < count; ++i) {
+                    PcDrainDirtyBlocks(targets[i], TRUE);
+                }
+                status = STATUS_SUCCESS;
+            } else {
+                status = STATUS_BUFFER_TOO_SMALL;
+            }
+            break;
+        }
+
         case IOCTL_PC_FLUSH_CACHE: {
             PPC_DEVICE_EXT targets[PC_MAX_VOLUMES];
             ULONG count = PcCollectTargets(0xFFFFFFFFu, targets);
@@ -1731,6 +1821,8 @@ NTSTATUS PcDispatchPnp(PDEVICE_OBJECT dev_obj, PIRP irp) {
             pc_u32 cfg_mode = PC_MODE_READ_ONLY;
             pc_u32 cfg_defer_ms = PC_DEFER_DEFAULT_LATENCY_MS;
             pc_u32 cfg_ra = 0u;
+            pc_u32 cfg_flush_mode = PC_FLUSH_NATIVE;
+            pc_u32 cfg_write_quota = 30u;
             BOOLEAN saved_released = FALSE;
             BOOLEAN has_saved = PcLoadVolumeConfig(
                 ext->volume_id,
@@ -1739,6 +1831,8 @@ NTSTATUS PcDispatchPnp(PDEVICE_OBJECT dev_obj, PIRP irp) {
                 &cfg_mode,
                 &cfg_defer_ms,
                 &cfg_ra,
+                &cfg_flush_mode,
+                &cfg_write_quota,
                 &saved_released
             );
             BOOLEAN skip_auto = saved_released ||
@@ -1765,6 +1859,8 @@ NTSTATUS PcDispatchPnp(PDEVICE_OBJECT dev_obj, PIRP irp) {
                         ext->cache_initialized = TRUE;
                         InterlockedExchange(&ext->mode, (LONG)cfg_mode);
                         InterlockedExchange(&ext->readahead_blocks, (LONG)cfg_ra);
+                        InterlockedExchange(&ext->flush_mode, (LONG)cfg_flush_mode);
+                        InterlockedExchange(&ext->write_quota_pct, (LONG)cfg_write_quota);
                         InterlockedExchange(&ext->enabled, 1);
                     } else {
                         pc_l1_destroy(&init_cache);
@@ -1846,6 +1942,8 @@ NTSTATUS PcAddDevice(PDRIVER_OBJECT drv_obj, PDEVICE_OBJECT pdo) {
     ext->defer_cfg.defer_latency_ms = PC_DEFER_DEFAULT_LATENCY_MS;
     ext->defer_cfg.dirty_high_watermark_pct = PC_DEFER_DEFAULT_WATERMARK;
     ext->defer_cfg.max_flush_batch_blocks = PC_DEFER_DEFAULT_BATCH;
+    ext->flush_mode = (LONG)PC_FLUSH_NATIVE;
+    ext->write_quota_pct = 30L;
     KeInitializeSpinLock(&ext->cache_lock);
     KeInitializeEvent(&ext->flush_event, SynchronizationEvent, FALSE);
     pc_l2_store_init_empty(&ext->l2_store);

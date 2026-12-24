@@ -6,7 +6,7 @@ Signature   = "$Windows NT$"
 Class       = Volume
 ClassGuid   = {71a27cdd-812a-11d0-bec7-08002be2092f}
 Provider    = %ProviderName%
-DriverVer   = 12/24/2026,0.7.0.0
+DriverVer   = 12/24/2026,0.8.0.0
 CatalogFile = primocache_filter.cat
 PnpLockdown = 1
 
