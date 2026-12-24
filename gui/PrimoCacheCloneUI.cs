@@ -301,7 +301,7 @@ namespace PrimoCacheCloneUI
             string volPath = @"\\.\" + driveLetter.TrimEnd('\\');
             using (SafeFileHandle h = CreateFileW(volPath, GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero))
+                IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | 0x02000000u, IntPtr.Zero))
             {
                 if (h.IsInvalid) return result;
                 // LOOKUP_STREAM_FROM_CLUSTER_INPUT: Flags(4) + NumberOfClusters(4) + Cluster(8) = 16 bytes
@@ -325,7 +325,7 @@ namespace PrimoCacheCloneUI
                         {
                             int entryOff = Marshal.ReadInt32(outPtr, 0);
                             int matches = Marshal.ReadInt32(outPtr, 4);
-                            if (matches > 0 && entryOff >= 12 && entryOff + 24 < (int)ret)
+                            if (matches > 0 && entryOff >= 8 && entryOff + 24 < (int)ret)
                             {
                                 // LOOKUP_STREAM_FROM_CLUSTER_ENTRY: OffsetToNext(4), Flags(4), Reserved(8), Cluster(8), FileName(WCHAR[])
                                 string name = Marshal.PtrToStringUni(new IntPtr(outPtr.ToInt64() + entryOff + 24));
@@ -817,6 +817,7 @@ namespace PrimoCacheCloneUI
         private readonly Label _lblLegendCounts = new Label();
         private volatile bool _cancelPrefetch = false;
         private readonly Dictionary<ulong, string> _ntfsNames = new Dictionary<ulong, string>();
+        private bool _ntfsQueried = false;
         private static readonly string PrefetchStorePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "prefetch_folders.txt");
 
         private readonly Label _inspTitle = new Label();
@@ -1643,8 +1644,9 @@ namespace PrimoCacheCloneUI
                 BeginInvoke(new Action(() =>
                 {
                     _ntfsNames.Clear();
+                    _ntfsQueried = true;
                     foreach (var kv in map) _ntfsNames[kv.Key] = kv.Value;
-                    _lblLegendCounts.Text = string.Format("Определено файлов NTFS ({0}): {1} совпадений из {2} блоков.", drv, map.Count, resp.returned_count);
+                    _lblLegendCounts.Text = string.Format("Определено файлов NTFS ({0}): {1} совпадений из {2} блоков.", drv, map.Count, Math.Min((int)resp.returned_count, 128));
                     RefreshExplorer();
                 }));
             });
@@ -1679,7 +1681,8 @@ namespace PrimoCacheCloneUI
                 ulong off = en.block_id * (ulong)resp.block_size;
                 string st = ((en.flags & 2u) != 0 ? "Dirty " : "Clean ") + ((en.flags & 1u) != 0 ? "(Hot)" : "(Cold)");
                 string fname;
-                if (!_ntfsNames.TryGetValue(en.block_id, out fname)) fname = "— (нажми «Показать файлы»)";
+                if (!_ntfsNames.TryGetValue(en.block_id, out fname))
+                    fname = _ntfsQueried ? "— (служебный кластер / не в первых 128)" : "— (нажми «Показать файлы»)";
 
                 var item = new ListViewItem(en.block_id.ToString("N0"));
                 item.SubItems.Add((off / 1048576.0).ToString("0.00") + " МБ");
@@ -1957,7 +1960,7 @@ namespace PrimoCacheCloneUI
                 double capMb = (s.capacity_blocks * s.block_size) / 1048576.0;
                 double usedMb = (s.valid_blocks * s.block_size) / 1048576.0;
                 ulong io = s.read_requests + s.write_requests;
-                bool isService = (list.count > 1) && (s.l2_attached == 0) && (s.dirty_blocks == 0)
+                bool isService = (list.count > 1) && (v.drive_letter == 0) && (s.l2_attached == 0) && (s.dirty_blocks == 0)
                     && (s.capacity_blocks == 0 || (!en && s.valid_blocks == 0));
                 if (isService)
                 {
