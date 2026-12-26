@@ -1,0 +1,43 @@
+;
+; anycache_filter.inf - AnyCache Clean-Room Volume Upper Filter Driver (VM / Test Signing)
+;
+[Version]
+Signature   = "$Windows NT$"
+Class       = Volume
+ClassGuid   = {71a27cdd-812a-11d0-bec7-08002be2092f}
+Provider    = %ProviderName%
+DriverVer   = 12/24/2026,0.8.0.0
+CatalogFile = anycache_filter.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+anycache_filter.sys = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[DefaultInstall.NTamd64]
+CopyFiles = @anycache_filter.sys
+AddReg    = AcFilter.AddReg
+
+[DefaultInstall.NTamd64.Services]
+AddService = anycache_filter, , AcFilter.Service.Inst
+
+[AcFilter.Service.Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 0 ; SERVICE_BOOT_START (change to 3 = DEMAND for safer initial VM tests)
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\anycache_filter.sys
+
+[AcFilter.AddReg]
+; WARNING: Install ONLY inside an isolated VM with snapshot and testsigning enabled.
+HKLM, System\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}, UpperFilters, 0x00010008, anycache_filter
+
+[Strings]
+ProviderName = "AnyCache"
+DiskName     = "AnyCache Volume Filter Driver Disk"
+ServiceDesc  = "AnyCache Volume Filter Driver"

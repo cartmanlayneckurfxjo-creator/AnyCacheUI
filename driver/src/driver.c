@@ -22,7 +22,7 @@
 #define PC_DEFAULT_CAPACITY_BLOCKS 8192u /* 32 MiB L1 RAM pool per filtered volume */
 #define PC_MAX_CACHED_IRP_BLOCKS   256u  /* 1 MiB max multi-block IRP fast path */
 #define PC_MIN_AUTO_CACHE_BYTES    (1024ULL * 1024ULL * 1024ULL) /* 1 GiB: skip System Reserved / Recovery */
-#define PC_REG_PARAMS_PATH         L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\primocache_filter\\Parameters"
+#define PC_REG_PARAMS_PATH         L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\anycache_filter\\Parameters"
 
 typedef struct _PC_DEVICE_EXT {
     BOOLEAN is_control_device;

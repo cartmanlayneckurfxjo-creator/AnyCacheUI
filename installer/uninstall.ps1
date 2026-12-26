@@ -2,8 +2,8 @@
 <#
 .SYNOPSIS
     Safe uninstaller for AnyCache (v0.8.0.0).
-    Flushes cache, removes ONLY 'primocache_filter' from Volume UpperFilters,
-    deletes service and DriverStore entry, removes shortcut and installed files.
+    Flushes cache, removes ONLY 'anycache_filter' (and legacy 'primocache_filter')
+    from Volume UpperFilters, deletes service and DriverStore entry, removes shortcut and files.
 #>
 param(
     [switch]$DeleteConfig
@@ -22,12 +22,12 @@ if (Test-Path $pcctl) {
     & $pcctl flush | Out-Null
 }
 
-# 2. Remove ONLY primocache_filter from UpperFilters (preserve partmgr / others!)
-Write-Host "[2/5] Removing primocache_filter from Volume UpperFilters..." -ForegroundColor Green
+# 2. Remove ONLY anycache_filter / legacy primocache_filter from UpperFilters (preserve partmgr / others!)
+Write-Host "[2/5] Removing anycache_filter from Volume UpperFilters..." -ForegroundColor Green
 try {
     $props = Get-ItemProperty -Path $ClassKey -Name UpperFilters -ErrorAction SilentlyContinue
     if ($null -ne $props -and $null -ne $props.UpperFilters) {
-        $filtered = @($props.UpperFilters | Where-Object { $_ -and ($_ -ne "primocache_filter") })
+        $filtered = @($props.UpperFilters | Where-Object { $_ -and ($_ -ne "anycache_filter") -and ($_ -ne "primocache_filter") })
         Set-ItemProperty -Path $ClassKey -Name UpperFilters -Value $filtered -Type MultiString
         Write-Host "  Remaining UpperFilters: $($filtered -join ', ')" -ForegroundColor Gray
     }
@@ -35,8 +35,9 @@ try {
     Write-Warning "Could not update UpperFilters: $_"
 }
 
-# 3. Remove service entry
-Write-Host "[3/5] Deleting service primocache_filter..." -ForegroundColor Green
+# 3. Remove service entries
+Write-Host "[3/5] Deleting service anycache_filter..." -ForegroundColor Green
+sc.exe delete anycache_filter | Out-Null
 sc.exe delete primocache_filter | Out-Null
 
 # 4. Remove OEM driver package from DriverStore
@@ -44,7 +45,7 @@ Write-Host "[4/5] Removing driver package from DriverStore..." -ForegroundColor 
 $enumOut = pnputil.exe /enum-drivers | Out-String
 $blocks = $enumOut -split "(?:\r?\n){2,}"
 foreach ($b in $blocks) {
-    if ($b -match "primocache_filter\.inf" -and $b -match "oem\d+\.inf") {
+    if (($b -match "anycache_filter\.inf" -or $b -match "primocache_filter\.inf") -and $b -match "oem\d+\.inf") {
         $oem = $Matches[0]
         Write-Host "  Deleting $oem..." -ForegroundColor Gray
         pnputil.exe /delete-driver $oem /force | Out-Null
@@ -53,6 +54,7 @@ foreach ($b in $blocks) {
 
 # 5. Optional registry config cleanup & file removal
 if ($DeleteConfig) {
+    Remove-Item -Recurse -Force "HKLM:\SYSTEM\CurrentControlSet\Services\anycache_filter\Parameters" -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force "HKLM:\SYSTEM\CurrentControlSet\Services\primocache_filter\Parameters" -ErrorAction SilentlyContinue
 }
 

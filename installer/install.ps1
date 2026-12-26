@@ -18,10 +18,10 @@ Write-Host "WARNING: Installs a WDM Volume Upper Filter kernel driver (SERVICE_B
 Write-Host "Install ONLY on an isolated VM (with Snapshot) or a dedicated test Windows SSD." -ForegroundColor Yellow
 
 $RequiredFiles = @(
-    "primocache_filter.sys",
-    "primocache_filter.cat",
-    "primocache_filter.inf",
-    "PrimoCacheCloneTest.cer",
+    "anycache_filter.sys",
+    "anycache_filter.cat",
+    "anycache_filter.inf",
+    "AnyCacheTest.cer",
     "AnyCache.exe",
     "pcctl.exe"
 )
@@ -41,7 +41,7 @@ if ($bcd -notmatch "testsigning\s+Yes") {
 }
 
 if (-not $Force) {
-    $ans = Read-Host "`nType YES to install primocache_filter onto this Windows installation"
+    $ans = Read-Host "`nType YES to install anycache_filter onto this Windows installation"
     if ($ans -ne "YES") {
         Write-Host "Cancelled." -ForegroundColor Gray
         exit 0
@@ -49,7 +49,7 @@ if (-not $Force) {
 }
 
 Write-Host "`n[1/4] Importing test certificate into LocalMachine Root + TrustedPublisher..." -ForegroundColor Green
-$cerPath = Join-Path $ScriptDir "PrimoCacheCloneTest.cer"
+$cerPath = Join-Path $ScriptDir "AnyCacheTest.cer"
 Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
 Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\TrustedPublisher" | Out-Null
 
@@ -60,7 +60,7 @@ Copy-Item -Force (Join-Path $ScriptDir "pcctl.exe") $InstallDir
 Copy-Item -Force (Join-Path $ScriptDir "uninstall.ps1") $InstallDir
 
 Write-Host "[3/4] Installing driver package via pnputil..." -ForegroundColor Green
-$infPath = Join-Path $ScriptDir "primocache_filter.inf"
+$infPath = Join-Path $ScriptDir "anycache_filter.inf"
 pnputil.exe /add-driver $infPath /install
 if ($LASTEXITCODE -ne 0) {
     Write-Error "pnputil failed with exit code $LASTEXITCODE"

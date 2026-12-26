@@ -32,8 +32,8 @@ $CacheSrc = Join-Path $ScriptDir "src\l1_cache.c"
 $L2Src = Join-Path $ScriptDir "src\l2_store.c"
 $DeferSrc = Join-Path $ScriptDir "src\defer_write.c"
 $IncludeDir = Join-Path $ScriptDir "include"
-$OutSys = Join-Path $OutDir "primocache_filter.sys"
-$OutPdb = Join-Path $OutDir "primocache_filter.pdb"
+$OutSys = Join-Path $OutDir "anycache_filter.sys"
+$OutPdb = Join-Path $OutDir "anycache_filter.pdb"
 $TempBat = Join-Path $OutDir "_build_tmp.cmd"
 
 $BatContent = @"
@@ -48,7 +48,7 @@ if errorlevel 1 exit /b 1
 
 Set-Content -Path $TempBat -Value $BatContent -Encoding ASCII
 
-Write-Host "Building primocache_filter.sys ($Config, WDK $KitVersion)..."
+Write-Host "Building anycache_filter.sys ($Config, WDK $KitVersion)..."
 try {
     & cmd.exe /c "`"$TempBat`""
     if ($LASTEXITCODE -ne 0) {

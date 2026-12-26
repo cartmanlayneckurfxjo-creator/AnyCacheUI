@@ -25,17 +25,17 @@ Contains:
 - AnyCache.exe (WinForms UI, .NET Framework 4.x built into Windows 10/11, RU/EN)
 - pcctl.exe (CLI control tool)
 
-Note: A Windows kernel driver (primocache_filter.sys) cannot run without
+Note: A Windows kernel driver (anycache_filter.sys) cannot run without
 installation and reboot. Use the Setup package to install the driver on an
 isolated VM or dedicated test Windows SSD.
 "@ | Set-Content -Encoding UTF8 (Join-Path $PortableDir "README_PORTABLE.txt")
 
 # 2. Setup package (driver + cert + UI + CLI + install/uninstall scripts)
 $SetupFiles = @(
-    @{ Src = Join-Path $PkgDir "primocache_filter.sys"; Dst = "primocache_filter.sys" },
-    @{ Src = Join-Path $PkgDir "pkg\primocache_filter.cat"; Dst = "primocache_filter.cat" },
-    @{ Src = Join-Path $Root "driver\primocache_filter.inf"; Dst = "primocache_filter.inf" },
-    @{ Src = Join-Path $PkgDir "PrimoCacheCloneTest.cer"; Dst = "PrimoCacheCloneTest.cer" },
+    @{ Src = Join-Path $PkgDir "anycache_filter.sys"; Dst = "anycache_filter.sys" },
+    @{ Src = Join-Path $PkgDir "pkg_ac\anycache_filter.cat"; Dst = "anycache_filter.cat" },
+    @{ Src = Join-Path $Root "driver\anycache_filter.inf"; Dst = "anycache_filter.inf" },
+    @{ Src = Join-Path $PkgDir "AnyCacheTest.cer"; Dst = "AnyCacheTest.cer" },
     @{ Src = Join-Path $PkgDir "PrimoCacheCloneUI.exe"; Dst = "AnyCache.exe" },
     @{ Src = Join-Path $PkgDir "pcctl.exe"; Dst = "pcctl.exe" },
     @{ Src = Join-Path $Root "installer\install.ps1"; Dst = "install.ps1" },

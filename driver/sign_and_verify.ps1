@@ -7,8 +7,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$SysPath = Join-Path $ScriptDir "build\primocache_filter.sys"
-$InfPath = Join-Path $ScriptDir "primocache_filter.inf"
+$SysPath = Join-Path $ScriptDir "build\anycache_filter.sys"
+$InfPath = Join-Path $ScriptDir "anycache_filter.inf"
 $KitRoot = "C:\Program Files (x86)\Windows Kits\10"
 
 $SignTool = Join-Path $KitRoot "bin\$KitVersion\x64\signtool.exe"
