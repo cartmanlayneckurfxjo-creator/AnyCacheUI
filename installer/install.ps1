@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Safe installer for PrimoCache Clone (v0.7.0.0) kernel driver + GUI/CLI.
+    Safe installer for AnyCache (v0.8.0.0) kernel driver + GUI/CLI.
     WARNING: Only install on an isolated VM or a dedicated test Windows installation!
 #>
 param(
@@ -10,10 +10,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$InstallDir = Join-Path $env:ProgramFiles "PrimoCacheClone"
+$InstallDir = Join-Path $env:ProgramFiles "AnyCache"
 $ClassKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}"
 
-Write-Host "=== PrimoCache Clone Installer (v0.7.0.0) ===" -ForegroundColor Cyan
+Write-Host "=== AnyCache Installer (v0.8.0.0) ===" -ForegroundColor Cyan
 Write-Host "WARNING: Installs a WDM Volume Upper Filter kernel driver (SERVICE_BOOT_START)." -ForegroundColor Yellow
 Write-Host "Install ONLY on an isolated VM (with Snapshot) or a dedicated test Windows SSD." -ForegroundColor Yellow
 
@@ -22,7 +22,7 @@ $RequiredFiles = @(
     "primocache_filter.cat",
     "primocache_filter.inf",
     "PrimoCacheCloneTest.cer",
-    "PrimoCacheCloneUI.exe",
+    "AnyCache.exe",
     "pcctl.exe"
 )
 foreach ($f in $RequiredFiles) {
@@ -55,7 +55,7 @@ Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\Tru
 
 Write-Host "[2/4] Copying files to $InstallDir..." -ForegroundColor Green
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-Copy-Item -Force (Join-Path $ScriptDir "PrimoCacheCloneUI.exe") $InstallDir
+Copy-Item -Force (Join-Path $ScriptDir "AnyCache.exe") $InstallDir
 Copy-Item -Force (Join-Path $ScriptDir "pcctl.exe") $InstallDir
 Copy-Item -Force (Join-Path $ScriptDir "uninstall.ps1") $InstallDir
 
@@ -69,11 +69,11 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Host "[4/4] Creating Desktop shortcut..." -ForegroundColor Green
 $ws = New-Object -ComObject WScript.Shell
-$lnkPath = Join-Path ([Environment]::GetFolderPath("Desktop")) "PrimoCache Clone.lnk"
+$lnkPath = Join-Path ([Environment]::GetFolderPath("Desktop")) "AnyCache.lnk"
 $lnk = $ws.CreateShortcut($lnkPath)
-$lnk.TargetPath = Join-Path $InstallDir "PrimoCacheCloneUI.exe"
+$lnk.TargetPath = Join-Path $InstallDir "AnyCache.exe"
 $lnk.WorkingDirectory = $InstallDir
-$lnk.Description = "PrimoCache Clone Control Panel"
+$lnk.Description = "AnyCache Control Panel"
 $lnk.Save()
 
 Write-Host "`nDone! Reboot Windows to activate the Volume Upper Filter driver." -ForegroundColor Cyan

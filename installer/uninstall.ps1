@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Safe uninstaller for PrimoCache Clone (v0.7.0.0).
+    Safe uninstaller for AnyCache (v0.8.0.0).
     Flushes cache, removes ONLY 'primocache_filter' from Volume UpperFilters,
     deletes service and DriverStore entry, removes shortcut and installed files.
 #>
@@ -10,10 +10,10 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
-$InstallDir = Join-Path $env:ProgramFiles "PrimoCacheClone"
+$InstallDir = Join-Path $env:ProgramFiles "AnyCache"
 $ClassKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}"
 
-Write-Host "=== PrimoCache Clone Uninstaller ===" -ForegroundColor Cyan
+Write-Host "=== AnyCache Uninstaller ===" -ForegroundColor Cyan
 
 # 1. Flush cache before removing filter
 $pcctl = Join-Path $InstallDir "pcctl.exe"
@@ -57,11 +57,13 @@ if ($DeleteConfig) {
 }
 
 Write-Host "[5/5] Removing shortcut and installed files..." -ForegroundColor Green
-$lnkPath = Join-Path ([Environment]::GetFolderPath("Desktop")) "PrimoCache Clone.lnk"
+$lnkPath = Join-Path ([Environment]::GetFolderPath("Desktop")) "AnyCache.lnk"
 Remove-Item -Force $lnkPath -ErrorAction SilentlyContinue
+$oldLnkPath = Join-Path ([Environment]::GetFolderPath("Desktop")) "PrimoCache Clone.lnk"
+Remove-Item -Force $oldLnkPath -ErrorAction SilentlyContinue
 
 if (Test-Path $InstallDir) {
-    Get-Process -Name "PrimoCacheCloneUI" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "AnyCache", "PrimoCacheCloneUI" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 300
     Remove-Item -Recurse -Force $InstallDir -ErrorAction SilentlyContinue
 }
