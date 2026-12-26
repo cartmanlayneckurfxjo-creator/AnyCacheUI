@@ -1,6 +1,6 @@
 # AnyCache (`v0.8.0.0`)
 
-Clean-room, personal-use Windows block-level storage cache — **no** disassembly or decompilation of proprietary binaries.
+Personal-use Windows block-level storage cache.
 
 > **Safety Warning:** Never install `driver/anycache_filter.inf` on your main host OS without a backup. Test kernel changes only inside an isolated VirtualBox VM (with a snapshot and `bcdedit /set testsigning on`) or a dedicated test Windows SSD. Never enable `Defer-Write` on `C:`, never place an L2 cache file on the same filtered volume or a USB flash drive, and do not combine `AnyCache` with other RAM write-back caching utilities on the same disk.
 
@@ -40,7 +40,6 @@ Clean-room, personal-use Windows block-level storage cache — **no** disassembl
 
 ## Docs
 
-- [spec.md](spec.md) — Architecture, modes, invariants, roadmap (M0–M6)
 - [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) — Live Windows 10 VM benchmark results
 - [driver/README.md](driver/README.md) — Driver build & VM test-signing instructions
 - [driver/M4_M5_DESIGN.md](driver/M4_M5_DESIGN.md) — M4 L2 (`PCL2CACH`) and M5 Defer-Write design contract
