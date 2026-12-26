@@ -1,8 +1,8 @@
 # AnyCache (`v0.8.0.0`)
 
-Clean-room, personal-use Windows block-level storage cache inspired by PrimoCache — **no** disassembly or decompilation of proprietary binaries.
+Clean-room, personal-use Windows block-level storage cache — **no** disassembly or decompilation of proprietary binaries.
 
-> **Safety Warning:** Never install `driver/primocache_filter.inf` on your main host OS without a backup. Test kernel changes only inside an isolated VirtualBox VM (with a snapshot and `bcdedit /set testsigning on`) or a dedicated test Windows SSD. Never enable `Defer-Write` on `C:`, never place an L2 cache file on the same filtered volume or a USB flash drive, and do not combine `AnyCache` with Crucial Momentum Cache / Samsung RAPID on the same disk.
+> **Safety Warning:** Never install `driver/anycache_filter.inf` on your main host OS without a backup. Test kernel changes only inside an isolated VirtualBox VM (with a snapshot and `bcdedit /set testsigning on`) or a dedicated test Windows SSD. Never enable `Defer-Write` on `C:`, never place an L2 cache file on the same filtered volume or a USB flash drive, and do not combine `AnyCache` with other RAM write-back caching utilities on the same disk.
 
 ## Features
 
@@ -63,7 +63,7 @@ gcc -Wall -Wextra -std=c11 driver/tools/pcctl.c -o driver/build/pcctl.exe
 .\driver\sign_and_verify.ps1
 
 # WinForms GUI (.NET Framework 4.x)
-& 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe' /nologo /target:winexe /optimize+ /win32icon:gui\app.ico /out:driver\build\PrimoCacheCloneUI.exe gui\PrimoCacheCloneUI.cs /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll
+& 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe' /nologo /target:winexe /optimize+ /win32icon:gui\app.ico /out:driver\build\AnyCache.exe gui\PrimoCacheCloneUI.cs /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll
 
 # Portable & Setup ZIP archives into D:\pc_test\
 .\installer\build_packages.ps1
